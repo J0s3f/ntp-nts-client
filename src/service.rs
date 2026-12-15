@@ -30,7 +30,7 @@ use crate::ipc::{self, Client, Reply, Request};
 use crate::policy::{PolicySource, PolicyState};
 use crate::registry::{self, Root};
 use crate::servers::{self, Protocol};
-use crate::sync::{self, Command, Control, Status, SyncConfig};
+use crate::sync::{self, Candidate, Command, Control, Status, SyncConfig};
 
 pub const SERVICE_NAME: &str = "nts-client";
 const DISPLAY_NAME: &str = "NTS Client";
@@ -898,12 +898,18 @@ fn service_main(_start_arguments: Vec<OsString>) {
         Config::load()
     }));
     let status = Arc::new(Mutex::new(Status::default()));
-    let source = match &managed {
-        Some(m) => m.source(),
-        None => config
-            .lock()
-            .map(|c| c.source())
-            .unwrap_or_else(|_| Config::default().source()),
+    let sync_candidates: Vec<Candidate> = match managed.as_deref() {
+        Some(sources) => candidates_from_policy(sources),
+        None => {
+            let legacy = config
+                .lock()
+                .map(|c| c.clone())
+                .unwrap_or_else(|_| Config::default());
+            vec![Candidate {
+                id: legacy.server.clone(),
+                source: legacy.source(),
+            }]
+        }
     };
 
     {
@@ -912,7 +918,14 @@ fn service_main(_start_arguments: Vec<OsString>) {
         let commands = Mutex::new(commands);
         thread::spawn(move || {
             let handler = move |req, client| {
-                handle_request(req, client, managed.as_deref(), &config, &status, &commands)
+                handle_request(
+                    req,
+                    client,
+                    managed.as_ref().map(|sources| sources.as_slice()),
+                    &config,
+                    &status,
+                    &commands,
+                )
             };
             if let Err(e) = ipc::serve(ipc::PIPE_NAME, handler)
                 && let Ok(mut l) = log.lock()
@@ -923,7 +936,7 @@ fn service_main(_start_arguments: Vec<OsString>) {
     }
 
     let sync_config = SyncConfig {
-        source,
+        candidates: sync_candidates,
         samples: 4,
         timeout: Duration::from_secs(5),
         poll: Duration::from_secs(64),
@@ -959,16 +972,18 @@ fn service_main(_start_arguments: Vec<OsString>) {
 }
 
 /// Turns a loaded policy into the effective service mode. Invalid policies
-/// stop the service; only true absence selects legacy configuration.
-fn policy_mode(state: PolicyState) -> Result<Option<PolicySource>, String> {
+/// stop the service; only true absence selects legacy configuration. The
+/// returned sources are kept in priority order with the favorite first.
+fn policy_mode(state: PolicyState) -> Result<Option<Vec<PolicySource>>, String> {
     match state {
         PolicyState::Absent => Ok(None),
-        PolicyState::Valid(policy) => policy
-            .sources
-            .into_iter()
-            .next()
-            .map(Some)
-            .ok_or_else(|| "policy.json has no sources".to_string()),
+        PolicyState::Valid(policy) => {
+            if policy.sources.is_empty() {
+                Err("policy.json has no sources".to_string())
+            } else {
+                Ok(Some(policy.sources))
+            }
+        }
         PolicyState::Invalid(reason) => Err(format!(
             "{} is invalid: {reason}",
             crate::policy::policy_path().display()
@@ -976,22 +991,35 @@ fn policy_mode(state: PolicyState) -> Result<Option<PolicySource>, String> {
     }
 }
 
+/// Builds the ordered sync-loop candidates from a valid policy. The first
+/// policy source is the configured favorite; later sources are fallbacks only.
+fn candidates_from_policy(sources: &[PolicySource]) -> Vec<Candidate> {
+    sources
+        .iter()
+        .map(|policy_source| Candidate {
+            id: policy_source.id.clone(),
+            source: policy_source.source(),
+        })
+        .collect()
+}
+
 /// Answers the tray app
 fn handle_request(
     request: Request,
     client: Client,
-    managed: Option<&PolicySource>,
+    managed: Option<&[PolicySource]>,
     config: &Mutex<Config>,
     status: &Mutex<Status>,
     commands: &Mutex<mpsc::Sender<Command>>,
 ) -> Reply {
-    let error = if let Some(managed) = managed {
+    let favorite = managed.and_then(|sources| sources.first());
+    let error = if let Some(favorite) = favorite {
         match request {
             Request::Status => None,
             Request::SetServer { .. } | Request::SetCustom { .. } => Some(format!(
                 "the server is managed by the administrator (source {:?} in policy.json); \
                  selection changes are disabled",
-                managed.id
+                favorite.id
             )),
         }
     } else {
@@ -1016,8 +1044,8 @@ fn handle_request(
             .err(),
         }
     };
-    let (server_id, custom, managed_flag) = if let Some(managed) = managed {
-        (managed.id.clone(), None, true)
+    let (server_id, custom, managed_flag) = if let Some(favorite) = favorite {
+        (favorite.id.clone(), None, true)
     } else {
         let (id, custom) = config
             .lock()
@@ -1092,12 +1120,15 @@ fn switch(
         return Ok(());
     }
     new.save()?;
-    let source = new.source();
+    let candidate = Candidate {
+        id: new.server.clone(),
+        source: new.source(),
+    };
     *config = new;
     commands
         .lock()
         .map_err(|_| "command lock poisoned")?
-        .send(Command::SetSource(source))
+        .send(Command::SetSource(candidate))
         .map_err(|_| "the sync loop has stopped".to_string())
 }
 
@@ -1457,12 +1488,27 @@ mod tests {
 
         let valid = PolicyState::Valid(Policy {
             version: 1,
-            sources: vec![managed_source("home", "192.0.2.10")],
+            sources: vec![
+                managed_source("home", "192.0.2.10"),
+                managed_source("travel-a", "nts-a.example.org"),
+                managed_source("travel-b", "nts-b.example.org"),
+            ],
         });
         let managed = policy_mode(valid).unwrap().unwrap();
-        assert_eq!(managed.id, "home");
-        assert_eq!(managed.source().host, "192.0.2.10");
-        assert_eq!(managed.source().protocol, Protocol::Nts);
+        assert_eq!(managed.len(), 3);
+        assert_eq!(managed[0].id, "home");
+        assert_eq!(managed[0].source().host, "192.0.2.10");
+        assert_eq!(managed[0].source().protocol, Protocol::Nts);
+
+        let candidates = candidates_from_policy(&managed);
+        let ids: Vec<&str> = candidates.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["home", "travel-a", "travel-b"]);
+        let hosts: Vec<&str> = candidates
+            .iter()
+            .map(|c| c.source.host.as_str())
+            .collect();
+        assert_eq!(hosts, ["192.0.2.10", "nts-a.example.org", "nts-b.example.org"]);
+        assert!(candidates.iter().all(|c| c.source.protocol == Protocol::Nts));
 
         let invalid = PolicyState::Invalid("malformed policy".into());
         let err = policy_mode(invalid).unwrap_err();
@@ -1471,7 +1517,10 @@ mod tests {
 
     #[test]
     fn managed_mode_rejects_both_selection_requests_before_switch() {
-        let managed = managed_source("home", "192.0.2.10");
+        let managed = vec![
+            managed_source("home", "192.0.2.10"),
+            managed_source("travel-a", "nts-a.example.org"),
+        ];
         // Even if a legacy custom config were present in memory, managed mode
         // must never report it or mutate it.
         let legacy = Config {
@@ -1576,7 +1625,11 @@ mod tests {
         assert!(!r.managed);
         assert_eq!(r.server_id, "netnod");
         assert_eq!(Config::load().server, "netnod");
-        assert!(matches!(rx.try_recv(), Ok(Command::SetSource(_))));
+        let Ok(Command::SetSource(candidate)) = rx.try_recv() else {
+            panic!("expected a server switch");
+        };
+        assert_eq!(candidate.id, r.server_id);
+        assert_eq!(candidate.source, config.lock().unwrap().source());
     }
 
     #[test]

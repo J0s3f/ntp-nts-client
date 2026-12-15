@@ -516,11 +516,14 @@ fn run_sync(args: &Args) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let config = sync::SyncConfig {
-        source: sync::Source {
-            host: args.server.clone(),
-            protocol: Protocol::Nts,
-            trust: TrustContext::System,
-        },
+        candidates: vec![sync::Candidate {
+            id: args.server.clone(),
+            source: sync::Source {
+                host: args.server.clone(),
+                protocol: Protocol::Nts,
+                trust: TrustContext::System,
+            },
+        }],
         samples: args.samples,
         timeout: args.timeout,
         poll: args.poll,
@@ -771,19 +774,35 @@ mod tests {
     }
 
     #[test]
-    fn policy_check_resolves_the_same_source_as_the_service() {
+    fn policy_check_resolves_each_ordered_source_like_the_service() {
         let policy = policy::Policy {
             version: 1,
-            sources: vec![policy::PolicySource {
-                id: "home".into(),
-                host: "192.0.2.10".into(),
-                ca_file: None,
-                trust: TrustContext::System,
-            }],
+            sources: vec![
+                policy::PolicySource {
+                    id: "home".into(),
+                    host: "192.0.2.10".into(),
+                    ca_file: None,
+                    trust: TrustContext::System,
+                },
+                policy::PolicySource {
+                    id: "travel-a".into(),
+                    host: "nts-a.example.org".into(),
+                    ca_file: None,
+                    trust: TrustContext::System,
+                },
+                policy::PolicySource {
+                    id: "travel-b".into(),
+                    host: "nts-b.example.org".into(),
+                    ca_file: None,
+                    trust: TrustContext::System,
+                },
+            ],
         };
-        let service_source = policy.active().source();
-        let check_source = policy.source_for_id("home").unwrap();
-        assert_eq!(service_source, check_source);
+        assert_eq!(policy.active().id, "home");
+        for source in &policy.sources {
+            let check_source = policy.source_for_id(&source.id).unwrap();
+            assert_eq!(source.source(), check_source);
+        }
         assert!(policy.source_for_id("other").is_err());
     }
 }

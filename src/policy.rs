@@ -4,6 +4,11 @@
 //! legacy behaviour; every other failure (read error, malformed JSON, unknown
 //! fields, unsupported versions or shapes) is reported as [`PolicyState::Invalid`]
 //! so callers never fall back to defaults silently.
+//!
+//! Version 1 accepts one or more `sources`. Their order is priority: the first
+//! entry is the configured favorite, later entries are fallbacks only. Every
+//! entry is still validated exactly like a single-source policy (unique IDs
+//! and targets, valid host, valid CA file/trust context).
 
 #[cfg(test)]
 use std::fs::OpenOptions;
@@ -70,7 +75,7 @@ impl PolicySource {
 }
 
 impl Policy {
-    /// Package E permits exactly one source, so this is always present.
+    /// The configured favorite: the first source in priority order.
     pub fn active(&self) -> &PolicySource {
         &self.sources[0]
     }
@@ -346,12 +351,6 @@ fn validate(raw: RawPolicy, dir: &Path) -> Result<Policy, String> {
         });
     }
 
-    if sources.len() > 1 {
-        return Err(format!(
-            "only one source is supported in this version (found {})",
-            sources.len()
-        ));
-    }
     Ok(Policy {
         version: raw.version,
         sources,
@@ -1174,10 +1173,6 @@ mod tests {
                 "port in host",
             ),
             (
-                r#"{"version":1,"sources":[{"id":"a","host":"a.example"},{"id":"b","host":"b.example"}]}"#,
-                "multiple sources",
-            ),
-            (
                 r#"{"version":1,"sources":[{"id":"a","host":"a.example"},{"id":"A","host":"b.example"}]}"#,
                 "duplicate id",
             ),
@@ -1214,12 +1209,52 @@ mod tests {
         assert!(e.contains("ca_file"), "{e}");
 
         let state = load_str(
-            r#"{"version":1,"sources":[{"id":"a","host":"a.example"},{"id":"b","host":"b.example"}]}"#,
+            r#"{"version":1,"sources":[{"id":"a","host":"a.example"},{"id":"b","host":"A.EXAMPLE"}]}"#,
         );
         let PolicyState::Invalid(e) = state else {
             panic!()
         };
-        assert!(e.contains("only one source"), "{e}");
+        assert!(e.contains("duplicate source target"), "{e}");
+    }
+
+    #[test]
+    fn multiple_sources_keep_priority_order_and_resolve_each_id() {
+        let ca = TestCa::new();
+        let dir = TempDir::new();
+        write_ca(&dir.0, "home-root.pem", ca.pem.as_bytes());
+        let json = serde_json::json!({
+            "version": 1,
+            "sources": [
+                {"id": "home", "host": "192.0.2.10", "ca_file": "home-root.pem"},
+                {"id": "travel-a", "host": "nts-a.example.org"},
+                {"id": "travel-b", "host": "nts-b.example.org"}
+            ]
+        })
+        .to_string();
+        let state = load_in(&dir.0, &json);
+        let PolicyState::Valid(policy) = state else {
+            panic!("expected valid multi-source policy, got {state:?}");
+        };
+        let ids: Vec<&str> = policy.sources.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["home", "travel-a", "travel-b"]);
+        assert_eq!(policy.active().id, "home");
+        assert!(matches!(policy.active().trust, TrustContext::PrivateCa(_)));
+        assert_eq!(policy.sources[1].trust, TrustContext::System);
+        assert_eq!(policy.sources[2].trust, TrustContext::System);
+
+        let home = policy.source_for_id("home").unwrap();
+        let a = policy.source_for_id("travel-a").unwrap();
+        let b = policy.source_for_id("travel-b").unwrap();
+        assert_eq!(home, policy.sources[0].source());
+        assert_eq!(a, policy.sources[1].source());
+        assert_eq!(b, policy.sources[2].source());
+        assert_eq!(home.host, "192.0.2.10");
+        assert_eq!(a.host, "nts-a.example.org");
+        assert_eq!(b.host, "nts-b.example.org");
+        assert!(matches!(home.trust, TrustContext::PrivateCa(_)));
+        assert_eq!(a.trust, TrustContext::System);
+        assert_eq!(b.trust, TrustContext::System);
+        assert!(policy.source_for_id("missing").is_err());
     }
 
     #[test]

@@ -19,7 +19,7 @@ tray's "What's new" link opens.
   saved state keep a legacy fallback; repeating an uninstall does not
   re-enable an originally disabled Windows Time service.
 - Optional administrator-managed `%ProgramData%\nts-client\policy.json` pins
-  the service to one NTS-only source with Windows system trust. A valid policy
+  the service to ordered NTS-only sources with per-source trust. A valid policy
   overrides the legacy server selection, marks replies as managed, and rejects
   server changes over the pipe. An invalid or unreadable policy stops service
   startup instead of falling back to defaults. `--sync` and `--nts --set`
@@ -41,6 +41,22 @@ tray's "What's new" link opens.
   source using the same host and trust anchors as the service. Absent, invalid
   or unknown policies exit with code 9 without touching the clock, service,
   registry or configuration.
+- Managed policies may list multiple sources in priority order (the first is
+  the configured favorite; a one-source policy is unchanged). The service
+  starts at the favorite, fails over within the same search pass after two
+  timed-out measurement cycles or immediately after an authentication/packet
+  validation failure, and returns to a higher-priority candidate only after
+  two separate valid background probe cycles. Probe samples are evidence only
+  and are never applied as clock corrections, no quorum or cross-source
+  averaging is used, and the favorite is never overwritten by a fallback.
+- Retries and background probes use capped exponential backoff with jitter
+  (base 64 s poll, cap 1024 s) and honour server RATE/Kiss-o'-Death cooldowns
+  without a blanket poll-rate increase. When all sources are unavailable the
+  service enters holdover, keeps only the calibrated frequency correction and
+  does not invent a last-valid age. Stale results from old generations or
+  requests are discarded, and switching sources preserves frequency while
+  isolating path/phase history and sessions/cookies. Legacy single-source mode
+  is unchanged.
 
 ## 1.0.3
 

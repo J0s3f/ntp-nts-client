@@ -22,7 +22,7 @@ By default, Windows syncs its clock with plain NTP, whose replies aren't signed.
 
 ## Features
 
-- A **background service** that keeps the clock in sync. Switching servers preserves the learned clock drift but starts a fresh set of offset measurements.
+- A **background service** that keeps the clock in sync. Switching servers preserves the learned clock drift but starts a fresh set of offset measurements. Managed policies can list ordered NTS sources with automatic failover and holdover.
 - A **tray app** showing the time, sync status (offset, delay, drift) and settings
 - **Built-in NTS servers** such as Cloudflare, Netnod, PTB, SIDN Labs, NIC.br and System76 are added by default, with plain NTP and custom servers available after a warning is displayed. Custom servers will try NTS first before falling back to NTP.
 - **Time zone picker** with Windows' automatic time zone capability
@@ -97,7 +97,7 @@ network check, clock change, fallback to plain NTP, or service/config change.
 
 ## Administrator-Managed Policy
 
-Administrators can pin the service to an NTS-only source with
+Administrators can pin the service to one or more ordered NTS-only sources with
 `C:\ProgramData\nts-client\policy.json`. The file is optional and read by the
 service at startup, by `--start`, and by the read-only `--check-policy`
 command; it is never edited by the tray, the service, or the named-pipe API.
@@ -106,23 +106,27 @@ command; it is never edited by the tray, the service, or the named-pipe API.
 {
   "version": 1,
   "sources": [
-    { "id": "home", "host": "192.0.2.10", "ca_file": "home-root.pem" }
+    { "id": "home", "host": "192.0.2.10", "ca_file": "home-root.pem" },
+    { "id": "travel-a", "host": "nts-a.example.org" },
+    { "id": "travel-b", "host": "nts-b.example.org" }
   ]
 }
 ```
 
-- `version` must be `1`. `sources` must contain exactly one entry in this
-  version; `id` is a short, stable ASCII identifier (letters, digits, `-`, `_`,
-  at most 32 characters), and `host` is a DNS name or IPv4/IPv6 literal without
-  URL scheme, path, port, brackets or whitespace. Unknown fields, duplicate
-  IDs/targets (case-insensitive), empty lists, other versions, and files over
-  64 KiB are rejected.
+- `version` must be `1`. `sources` must contain at least one entry. **Order is
+  priority:** the first entry is the configured favorite, later entries are
+  fallbacks only. `id` is a short, stable ASCII identifier (letters, digits,
+  `-`, `_`, at most 32 characters), and `host` is a DNS name or IPv4/IPv6
+  literal without URL scheme, path, port, brackets or whitespace. Unknown
+  fields, duplicate IDs/targets (case-insensitive), empty lists, other
+  versions, and files over 64 KiB are rejected. A one-source policy behaves
+  exactly like before.
 - Without `ca_file`, the source uses Windows system trust exactly as before.
   With `ca_file`, **only that CA bundle** authenticates this source's NTS-KE
   server. The Windows certificate store is neither consulted nor modified, and
-  the other sources, if any in a later version, keep their own trust context.
-  TLS identity is still the configured `host`; an IP literal requires a
-  matching IP SAN in the server certificate.
+  every other source keeps its own trust context. TLS identity is still the
+  configured `host`; an IP literal requires a matching IP SAN in the server
+  certificate.
 - `ca_file` is a bare filename directly under
   `C:\ProgramData\nts-client\trust` (for example `home-root.pem`), never a
   path. Absolute, UNC, drive/device, ADS (`:`), separator, `..`, leading or
@@ -140,11 +144,12 @@ command; it is never edited by the tray, the service, or the named-pipe API.
   and CA are only read at service startup and by `--start`/`--check-policy`.
   A runtime certificate error (for example an expired server certificate)
   affects only the source using that trust context.
-- **Valid policy:** the service uses that NTS source, ignores
+- **Valid policy:** the service uses the ordered sources, ignores
   `config.json` for the active source, reports `managed: true` over the pipe
-  (the service ID is the policy `id`), and rejects `SetServer` and `SetCustom`
-  regardless of `accept_unauthenticated` or client admin rights. Change the
-  file as an administrator and restart the service to apply it.
+  (the service ID is the configured favorite's policy `id`), and rejects
+  `SetServer` and `SetCustom` regardless of `accept_unauthenticated` or client
+  admin rights. Change the file as an administrator and restart the service to
+  apply it.
 - **Invalid or unreadable policy:** the service does not start and does not
   fall back to legacy defaults or correct the clock. `--start` fails with the
   reason, the installer shows it, and the reason is written to `sync.log`.
@@ -153,6 +158,44 @@ command; it is never edited by the tray, the service, or the named-pipe API.
 - While `policy.json` exists (valid or invalid), the clock-changing CLI
   commands `--sync` and `--nts --set` refuse to run. Read-only `--nts` and
   `--nts-ke` queries remain available.
+
+### Source Selection, Failover and Recovery
+
+With multiple policy sources the service starts at the favorite (first entry)
+and searches in priority order within the same pass:
+
+- Only an authenticated, protocol-valid UDP time sample counts as a
+  measurement. A successful NTS-KE handshake, TCP connection or cookie stash
+  is not evidence and never reaches the clock discipline.
+- A timeout or unreachable source gets two failed measurement cycles before
+  the service moves on. The first timeout retries after about 4 s (bounded
+  jitter), not an extra full 64 s poll; the second failure switches to the next
+  allowed candidate immediately in the same search pass. Authentication or
+  packet-validation failures discard the cycle immediately and try the next
+  candidate. No quorum or cross-source averaging is used.
+- If every candidate is unavailable, the service enters holdover: it keeps the
+  calibrated frequency correction, drops any old phase correction, and does
+  not claim a last-valid age if it has never synchronized.
+- Retries use capped exponential backoff with ±20 % jitter (base one 64 s
+  poll, cap 1024 s, RFC 5905's maximum poll interval). A server `RATE` or other
+  Kiss-o'-Death reply cools that candidate down for at least twice the poll
+  interval (128 s by default, capped at 1024 s). The normal poll rate is never
+  increased as a blanket policy.
+- While running on a fallback, higher-priority candidates are probed in the
+  background without blocking the active source, with bounded backoff. The
+  service returns to a higher-priority candidate only after two separate valid
+  probe cycles; probe samples are selection evidence only and are never applied
+  as clock corrections. The fresh active measurement after the switch is the
+  one applied to the discipline.
+- Stale or late results are discarded using the configuration/network
+  generation, request id and candidate identity. A source switch keeps the
+  learned frequency but clears path/phase history via the same discipline
+  isolation as manual server switches; sessions and cookies are never shared
+  across source identities or trust contexts.
+- The configured favorite is never overwritten by a fallback, and a fallback
+  choice is never saved into `config.json` or `policy.json`.
+- Legacy mode (no policy) still uses a single configured server with the
+  existing behaviour: no failover, normal poll retry and holdover.
 
 On new installs and upgrades, the installer's `--install` step applies
 protected Windows ACLs to the data directory, `trust`, and an existing

@@ -12,6 +12,7 @@ pub mod packet;
 pub mod policy;
 pub mod probe;
 pub mod registry;
+pub mod selection;
 pub mod servers;
 pub mod service;
 pub mod sync;
