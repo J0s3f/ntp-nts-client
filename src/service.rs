@@ -1494,8 +1494,10 @@ mod tests {
             &status,
             &commands,
         );
+        assert_eq!(r.error, None);
         assert!(!r.managed);
         assert_eq!(r.server_id, "netnod");
+        assert_eq!(Config::load().server, "netnod");
         assert!(matches!(rx.try_recv(), Ok(Command::SetSource(_))));
     }
 
