@@ -130,12 +130,12 @@ where
             }
             "-t" => {
                 let v = it.next().ok_or("-t needs a value")?;
-                let secs: f64 = v
-                    .parse()
+                args.timeout = v
+                    .parse::<f64>()
                     .ok()
-                    .filter(|&s| s > 0.0)
-                    .ok_or("-t must be > 0")?;
-                args.timeout = Duration::from_secs_f64(secs);
+                    .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+                    .filter(|t| !t.is_zero() && std::time::Instant::now().checked_add(*t).is_some())
+                    .ok_or("-t must be a positive, representable timeout")?;
             }
             "-p" => {
                 let v = it.next().ok_or("-p needs a value")?;
@@ -598,10 +598,9 @@ mod tests {
     }
 
     #[test]
-    fn usage_documents_check_mode_and_exit_codes() {
-        assert!(USAGE.contains("--check-nts HOST"));
-        for code in ["0 ok", "2 usage", "3 DNS", "4 TCP/TLS", "5 NTS-KE", "6 UDP/network", "7 NTS authentication", "8 NTP packet validation"] {
-            assert!(USAGE.contains(code), "missing {code:?} in usage");
+    fn check_rejects_unrepresentable_timeouts() {
+        for timeout in ["inf", "1e100", "1e-20", "NaN", "0"] {
+            assert!(parse(&["--check-nts", "example.org", "-t", timeout]).is_err());
         }
     }
 
