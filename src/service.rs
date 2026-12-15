@@ -76,11 +76,6 @@ pub fn install() -> Result<(), String> {
             describe(e)
         )
     })?;
-    // A service that already exists was installed by an older version (or a
-    // previous install); if we have no snapshot, its original Windows Time
-    // state is unknown rather than something we may invent.
-    let existed = service_exists(&manager)?;
-
     let info = ServiceInfo {
         name: SERVICE_NAME.into(),
         display_name: DISPLAY_NAME.into(),
@@ -93,8 +88,9 @@ pub fn install() -> Result<(), String> {
         account_name: Some(ACCOUNT.into()),
         account_password: None,
     };
-    let service = match manager.create_service(&info, ServiceAccess::CHANGE_CONFIG) {
-        Ok(s) => s,
+    let access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::DELETE;
+    let (service, existed) = match manager.create_service(&info, access) {
+        Ok(s) => (s, false),
         // Installing over an older version: point the existing one at this exe
         Err(windows_service::Error::Winapi(e))
             if e.raw_os_error() == Some(ERROR_SERVICE_EXISTS as i32) =>
@@ -104,14 +100,25 @@ pub fn install() -> Result<(), String> {
                 .map_err(|e| format!("could not open the service: {}", describe(e)))?;
             s.change_config(&info)
                 .map_err(|e| format!("could not update the service: {}", describe(e)))?;
-            s
+            (s, true)
         }
         Err(e) => return Err(format!("could not create the service: {}", describe(e))),
     };
-    service.set_description(DESCRIPTION).map_err(describe)?;
-    // Record the actual Windows Time state before the first takeover. Never
-    // overwrite an existing record.
-    ensure_snapshot(&manager, existed)?;
+    // A failed fresh install must not leave an auto-start service without
+    // a snapshot: a retry would mistake it for a legacy install.
+    let setup = service
+        .set_description(DESCRIPTION)
+        .map_err(describe)
+        .and_then(|()| ensure_snapshot(&manager, existed));
+    if let Err(e) = setup {
+        if !existed && let Err(remove_err) = service.delete() {
+            return Err(format!(
+                "{e}; could not remove the new service: {}",
+                describe(remove_err)
+            ));
+        }
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -142,35 +149,35 @@ pub fn stop() -> Result<(), String> {
 pub fn uninstall() -> Result<(), String> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .map_err(|e| format!("could not open the service manager: {}", describe(e)))?;
-    match manager.open_service(
+    let snapshot = match manager.open_service(
         SERVICE_NAME,
         ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
     ) {
         Ok(service) => {
+            // Only an installed service is evidence of a legacy takeover.
+            // Keep the marker for a retry if restoration fails after deletion.
+            let snapshot = ensure_snapshot(&manager, true);
             if state_of(&service)? != ServiceState::Stopped {
                 service.stop().map_err(describe)?;
                 // A burst in progress can take ~20 s to notice the stop
                 wait_for(&service, ServiceState::Stopped, Duration::from_secs(40))?;
             }
             service.delete().map_err(describe)?;
+            Some(snapshot.map_err(|e| format!("removed the service, but {e}"))?)
         }
         Err(windows_service::Error::Winapi(e))
-            if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) => {}
+            if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) => load_snapshot()?,
         Err(e) => {
             return Err(format!(
                 "could not open the service (run elevated): {}",
                 describe(e)
             ));
         }
-    }
-
-    let snapshot = match load_snapshot() {
-        Ok(s) => s,
-        Err(e) => return Err(format!("removed the service, but {e}")),
     };
-    let current = match query_w32time(&manager) {
-        Ok(c) => c,
-        Err(e) => return Err(format!("removed the service, but {e}")),
+    let current = if snapshot.is_some() {
+        query_w32time(&manager).map_err(|e| format!("removed the service, but {e}"))?
+    } else {
+        None
     };
     let decision = uninstall_decision(snapshot.as_ref(), current);
     let outcome = match &decision {
@@ -213,49 +220,56 @@ pub fn start() -> Result<(), String> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .map_err(|e| format!("could not open the service manager: {}", describe(e)))?;
     let service = manager
-        .open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::START)
+        .open_service(
+            SERVICE_NAME,
+            ServiceAccess::QUERY_STATUS | ServiceAccess::START | ServiceAccess::STOP,
+        )
         .map_err(|e| format!("could not open the service (run elevated): {}", describe(e)))?;
 
     // A service without a snapshot predates snapshot support: record a legacy
     // marker instead of claiming its current (already disabled) Windows Time
     // state is the original one.
     let snapshot = ensure_snapshot(&manager, true)?;
-    // Actual state right before this start, used only to undo *this*
-    // transition on failure when the persistent snapshot is a legacy marker.
+    // On a retry an administrator may have changed Windows Time since install.
     let pre_start = query_w32time(&manager)?;
 
-    let mut nts_touched = false;
+    let mut started_here = false;
     let result = (|| -> Result<(), String> {
         disable_w32time(&manager)?;
         if state_of(&service)? != ServiceState::Running {
-            nts_touched = true;
             service
                 .start::<&str>(&[])
                 .map_err(|e| format!("could not start the service: {}", describe(e)))?;
+            started_here = true;
             wait_for(&service, ServiceState::Running, Duration::from_secs(30))?;
         }
         Ok(())
     })();
 
     if let Err(e) = result {
-        let mut notes = Vec::new();
-        if nts_touched && let Err(stop_err) = stop_nts_service(&manager) {
-            notes.push(format!("could not stop the service: {stop_err}"));
-        }
-        let rollback = if snapshot.legacy {
-            W32TimeSnapshot::capture(pre_start)
-        } else {
-            snapshot
-        };
-        match restore_after_failed_start(&manager, &rollback) {
-            Ok(()) => notes.push("Windows Time was restored".into()),
-            Err(restore_err) => {
-                notes.push(format!("could not restore Windows Time: {restore_err}"))
-            }
-        }
-        return Err(format!("{e} [{}]", notes.join("; ")));
+        let stopped = stop_nts_service(&service, started_here);
+        return Err(failed_start_error(e, stopped, || {
+            let rollback = rollback_snapshot(snapshot, pre_start);
+            restore_after_failed_start(&manager, &rollback)
+        }));
     }
     Ok(())
+}
+
+fn failed_start_error(
+    error: String,
+    stopped: Result<(), String>,
+    restore: impl FnOnce() -> Result<(), String>,
+) -> String {
+    if let Err(e) = stopped {
+        return format!(
+            "{error} [could not confirm NTS Client stopped: {e}; Windows Time was not restored]"
+        );
+    }
+    match restore() {
+        Ok(()) => format!("{error} [Windows Time was restored]"),
+        Err(e) => format!("{error} [could not restore Windows Time: {e}]"),
+    }
 }
 
 pub fn query() -> Result<Option<ServiceState>, String> {
@@ -315,10 +329,6 @@ impl W32StartType {
             Self::Demand => SERVICE_DEMAND_START,
             Self::Disabled => SERVICE_DISABLED,
         }
-    }
-
-    fn can_start(self) -> bool {
-        !matches!(self, Self::Disabled)
     }
 
     fn label(self) -> &'static str {
@@ -415,10 +425,23 @@ fn snapshot_decision(
     }
 }
 
+fn rollback_snapshot(
+    saved: W32TimeSnapshot,
+    before: Option<(W32StartType, bool)>,
+) -> W32TimeSnapshot {
+    // After --stop for an upgrade, undo the original takeover. Otherwise
+    // undo only what this attempt changed, not an administrator's changes.
+    if !saved.legacy && before == Some((W32StartType::Disabled, false)) {
+        saved
+    } else {
+        W32TimeSnapshot::capture(before)
+    }
+}
+
 fn desired_state(snapshot: &W32TimeSnapshot) -> Option<(W32StartType, bool)> {
     snapshot
         .start_type
-        .map(|start_type| (start_type, snapshot.running && start_type.can_start()))
+        .map(|start_type| (start_type, snapshot.running))
 }
 
 /// What restoring Windows Time should do
@@ -461,7 +484,7 @@ fn rollback_decision(
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum UninstallAction {
     Nothing,
-    /// No snapshot exists; only put a still-disabled service back to manual.
+    /// An installed legacy service had no snapshot of the original state.
     LegacyManual,
     Restore {
         start_type: W32StartType,
@@ -491,7 +514,7 @@ fn uninstall_decision(
     current: Option<(W32StartType, bool)>,
 ) -> UninstallAction {
     let Some(snapshot) = snapshot else {
-        return legacy_uninstall_decision(current);
+        return UninstallAction::Nothing;
     };
     if snapshot.legacy {
         return legacy_uninstall_decision(current);
@@ -509,8 +532,8 @@ fn uninstall_decision(
     if cur_type == orig_type && cur_running == orig_running {
         return UninstallAction::Nothing;
     }
-    // Disabled is the state our takeover sets, so we may restore from it.
-    if cur_type == W32StartType::Disabled {
+    // Our takeover always stops the service as well as disabling it.
+    if cur_type == W32StartType::Disabled && !cur_running {
         return UninstallAction::Restore {
             start_type: orig_type,
             start: orig_running && !cur_running,
@@ -548,18 +571,6 @@ fn save_snapshot(snapshot: &W32TimeSnapshot) -> Result<(), String> {
 fn delete_snapshot() -> Result<(), String> {
     registry::delete_value(Root::LocalMachine, SNAPSHOT_KEY, SNAPSHOT_VALUE)
         .map_err(|e| format!("could not delete the Windows Time snapshot: {e}"))
-}
-
-fn service_exists(manager: &ServiceManager) -> Result<bool, String> {
-    match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
-        Ok(_) => Ok(true),
-        Err(windows_service::Error::Winapi(e))
-            if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) =>
-        {
-            Ok(false)
-        }
-        Err(e) => Err(format!("could not query the service: {}", describe(e))),
-    }
 }
 
 fn query_w32time(manager: &ServiceManager) -> Result<Option<(W32StartType, bool)>, String> {
@@ -608,21 +619,41 @@ fn apply_w32time_restore(
     };
     let current =
         W32StartType::from_service(w32time.query_config().map_err(describe)?.start_type);
-    if current != start_type {
-        set_start_type(&w32time, start_type.to_raw())
+    // Disabled controls future starts; a service may already have been
+    // running when disabled. In that case enable it only for StartService.
+    let temporary = start && start_type == W32StartType::Disabled;
+    let initial_type = if temporary {
+        W32StartType::Demand
+    } else {
+        start_type
+    };
+    if current != initial_type {
+        set_start_type(&w32time, initial_type.to_raw())
             .map_err(|e| format!("could not restore Windows Time start type: {e}"))?;
     }
-    let state = state_of(&w32time)?;
+    let result = restore_running_state(&w32time, start, stop);
+    if temporary && let Err(e) = set_start_type(&w32time, SERVICE_DISABLED) {
+        let failure = format!("could not return Windows Time to disabled: {e}");
+        return Err(match result {
+            Ok(()) => failure,
+            Err(start_err) => format!("{start_err}; {failure}"),
+        });
+    }
+    result
+}
+
+fn restore_running_state(w32time: &Service, start: bool, stop: bool) -> Result<(), String> {
+    let state = state_of(w32time)?;
     if stop && state != ServiceState::Stopped {
         w32time
             .stop()
             .map_err(|e| format!("could not stop Windows Time: {}", describe(e)))?;
-        wait_for(&w32time, ServiceState::Stopped, Duration::from_secs(30))?;
+        wait_for(w32time, ServiceState::Stopped, Duration::from_secs(30))?;
     } else if start && state != ServiceState::Running {
         w32time
             .start::<&str>(&[])
             .map_err(|e| format!("could not start Windows Time: {}", describe(e)))?;
-        wait_for(&w32time, ServiceState::Running, Duration::from_secs(30))?;
+        wait_for(w32time, ServiceState::Running, Duration::from_secs(30))?;
     }
     Ok(())
 }
@@ -658,24 +689,17 @@ fn restore_w32time_legacy(manager: &ServiceManager) -> Result<(), String> {
     Ok(())
 }
 
-fn stop_nts_service(manager: &ServiceManager) -> Result<(), String> {
-    let service = match manager.open_service(
-        SERVICE_NAME,
-        ServiceAccess::QUERY_STATUS | ServiceAccess::STOP,
-    ) {
-        Ok(s) => s,
-        Err(windows_service::Error::Winapi(e))
-            if e.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) =>
-        {
-            return Ok(());
+fn stop_nts_service(service: &Service, started_here: bool) -> Result<(), String> {
+    match state_of(service)? {
+        ServiceState::Stopped => return Ok(()),
+        ServiceState::StopPending => {}
+        // A concurrent start (or an already running service) isn't ours to stop.
+        state if !started_here => return Err(format!("service is {state:?}")),
+        _ => {
+            service.stop().map_err(describe)?;
         }
-        Err(e) => return Err(describe(e)),
-    };
-    if state_of(&service)? != ServiceState::Stopped {
-        service.stop().map_err(describe)?;
-        wait_for(&service, ServiceState::Stopped, Duration::from_secs(20))?;
     }
-    Ok(())
+    wait_for(service, ServiceState::Stopped, Duration::from_secs(40))
 }
 
 /// Disabling, not just stopping, keeps it down: otherwise its domain-join
@@ -841,7 +865,7 @@ fn service_main(_start_arguments: Vec<OsString>) {
         }
     };
     let report = |state, accept, exit_code| {
-        let _ = status_handle.set_service_status(ServiceStatus {
+        status_handle.set_service_status(ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
             current_state: state,
             controls_accepted: accept,
@@ -849,18 +873,20 @@ fn service_main(_start_arguments: Vec<OsString>) {
             checkpoint: 0,
             wait_hint: Duration::ZERO,
             process_id: None,
-        });
+        })
     };
 
     let managed = match policy_mode(PolicyState::load(&config::data_dir())) {
         Ok(m) => m.map(Arc::new),
         Err(e) => {
             write_log(&format!("error: {e}"));
-            report(
+            if let Err(e) = report(
                 ServiceState::Stopped,
                 ServiceControlAccept::empty(),
                 ServiceExitCode::ServiceSpecific(2),
-            );
+            ) {
+                write_log(&format!("could not report stopped: {}", describe(e)));
+            }
             return;
         }
     };
@@ -896,11 +922,6 @@ fn service_main(_start_arguments: Vec<OsString>) {
         });
     }
 
-    report(
-        ServiceState::Running,
-        ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-        ServiceExitCode::Win32(0),
-    );
     let sync_config = SyncConfig {
         source,
         samples: 4,
@@ -912,6 +933,14 @@ fn service_main(_start_arguments: Vec<OsString>) {
         &Control::on(command_rx),
         &status,
         &mut |line| write_log(line),
+        || {
+            report(
+                ServiceState::Running,
+                ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+                ServiceExitCode::Win32(0),
+            )
+            .map_err(describe)
+        },
     );
     let exit_code = match result {
         Ok(()) => ServiceExitCode::Win32(0),
@@ -920,11 +949,13 @@ fn service_main(_start_arguments: Vec<OsString>) {
             ServiceExitCode::ServiceSpecific(1)
         }
     };
-    report(
+    if let Err(e) = report(
         ServiceState::Stopped,
         ServiceControlAccept::empty(),
         exit_code,
-    );
+    ) {
+        write_log(&format!("could not report stopped: {}", describe(e)));
+    }
 }
 
 /// Turns a loaded policy into the effective service mode. Invalid policies
@@ -1247,6 +1278,50 @@ mod tests {
     }
 
     #[test]
+    fn failed_stop_prevents_windows_time_restart() {
+        let error = failed_start_error("start timed out".into(), Err("still running".into()), || {
+            panic!("must not restore Windows Time while NTS Client may be running")
+        });
+        assert!(error.contains("start timed out"));
+        assert!(error.contains("still running"));
+        assert!(error.contains("Windows Time was not restored"));
+    }
+
+    #[test]
+    fn failed_retry_preserves_admin_changes_but_failed_upgrade_undoes_takeover() {
+        let original = W32TimeSnapshot::capture(AUTO_RUNNING);
+        assert_eq!(rollback_snapshot(original, DISABLED_STOPPED), original);
+        assert_eq!(
+            rollback_snapshot(original, DEMAND_STOPPED),
+            W32TimeSnapshot::capture(DEMAND_STOPPED)
+        );
+        assert_eq!(
+            rollback_snapshot(W32TimeSnapshot::legacy(), DISABLED_STOPPED),
+            W32TimeSnapshot::capture(DISABLED_STOPPED)
+        );
+    }
+
+    #[test]
+    fn disabled_and_running_is_not_the_takeover_state() {
+        let running = Some((W32StartType::Disabled, true));
+        let original = W32TimeSnapshot::capture(running);
+        assert_eq!(
+            uninstall_decision(Some(&original), DISABLED_STOPPED),
+            UninstallAction::Restore {
+                start_type: W32StartType::Disabled,
+                start: true,
+                stop: false,
+            }
+        );
+        assert_eq!(rollback_decision(&original, running), RestoreAction::None);
+        let manual = W32TimeSnapshot::capture(DEMAND_STOPPED);
+        assert!(matches!(
+            uninstall_decision(Some(&manual), running),
+            UninstallAction::Conflict(_)
+        ));
+    }
+
+    #[test]
     fn stop_only_stops_the_nts_service_and_preserves_snapshot() {
         assert_eq!(stop_action(), StopAction::ServiceOnly);
         let original = W32TimeSnapshot::capture(DEMAND_STOPPED);
@@ -1332,20 +1407,22 @@ mod tests {
     }
 
     #[test]
-    fn legacy_without_snapshot_max_restores_disabled_to_manual() {
+    fn uninstall_without_service_or_snapshot_never_enables_windows_time() {
         assert_eq!(
             uninstall_decision(None, DISABLED_STOPPED),
-            UninstallAction::LegacyManual
+            UninstallAction::Nothing
         );
         assert_eq!(
             uninstall_decision(None, Some((W32StartType::Auto, true))),
             UninstallAction::Nothing
         );
         assert_eq!(uninstall_decision(None, None), UninstallAction::Nothing);
+    }
 
-        // A marker from an upgraded legacy install behaves the same and never
-        // pretends a state was captured.
-        let legacy = W32TimeSnapshot::legacy();
+    #[test]
+    fn legacy_without_snapshot_max_restores_disabled_to_manual() {
+        let (legacy, _) = snapshot_decision(None, true, DISABLED_STOPPED);
+        assert!(legacy.legacy);
         assert_eq!(
             uninstall_decision(Some(&legacy), DISABLED_STOPPED),
             UninstallAction::LegacyManual

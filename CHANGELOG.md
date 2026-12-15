@@ -14,9 +14,10 @@ tray's "What's new" link opens.
   update and uninstall. The actual start type and running state are recorded
   in `HKLM` before the first takeover and restored on uninstall unless Windows
   Time was changed externally; in that case the conflict is reported and
-  nothing is overwritten. A failed service start rolls Windows Time back.
-  Older installs without a saved state keep a legacy fallback without claiming
-  an original state.
+  nothing is overwritten. A failed service start rolls Windows Time back
+  only after confirming NTS Client has stopped. Older installs without a
+  saved state keep a legacy fallback; repeating an uninstall does not
+  re-enable an originally disabled Windows Time service.
 - Optional administrator-managed `%ProgramData%\nts-client\policy.json` pins
   the service to one NTS-only source with Windows system trust. A valid policy
   overrides the legacy server selection, marks replies as managed, and rejects

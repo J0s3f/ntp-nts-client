@@ -37,8 +37,8 @@ Usage: nts-client [SERVER] [-n SAMPLES] [-t TIMEOUT_SECS] [--nts [--set] | --nts
                starts at boot. Pick its server with nts-tray.
                Logs to %ProgramData%\\nts-client\\sync.log
   --start      stop and disable Windows Time so nothing restarts it, then
-               start the service; restores Windows Time if starting fails
-               (nts-tray runs this after an admin prompt)
+               start the service; rolls back a failed start once NTS is
+               confirmed stopped (nts-tray runs this after an admin prompt)
   --stop       stop the service (the installer runs this before upgrading);
                keeps Windows Time and its saved original state untouched
   --uninstall  stop and remove the service, and restore Windows Time to the
@@ -423,11 +423,6 @@ fn run_sync(args: &Args) -> ExitCode {
         eprintln!("error: {e}");
         return ExitCode::FAILURE;
     }
-    // Ctrl+C ends the process without unwinding, so reset the rate from the handler
-    if let Err(e) = clock::reset_rate_on_console_exit() {
-        eprintln!("error: {e}");
-        return ExitCode::FAILURE;
-    }
     let config = sync::SyncConfig {
         source: sync::Source {
             host: args.server.clone(),
@@ -438,9 +433,14 @@ fn run_sync(args: &Args) -> ExitCode {
         poll: args.poll,
     };
     let status = Mutex::new(sync::Status::default());
-    match sync::run(config, &sync::Control::never(), &status, &mut |line| {
-        println!("{line}")
-    }) {
+    match sync::run(
+        config,
+        &sync::Control::never(),
+        &status,
+        &mut |line| println!("{line}"),
+        // Ctrl+C ends the process without unwinding, so reset the rate from the handler.
+        || clock::reset_rate_on_console_exit().map_err(|e| e.to_string()),
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
