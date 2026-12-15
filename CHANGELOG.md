@@ -3,7 +3,7 @@
 Each version's section here is also its GitHub release notes, and what the
 tray's "What's new" link opens.
 
-## Unreleased
+## 1.1.0
 
 - Bound clock corrections after outages and source changes without changing the
   existing controller tuning (128 ms step threshold, 500 ppm slew limit,
