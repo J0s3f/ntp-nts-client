@@ -10,6 +10,13 @@ tray's "What's new" link opens.
   negotiated target, phase offset (positive when the local clock is behind the
   server), RTT, stratum and a stable phase-specific exit code. It never changes
   the clock, service, registry or configuration and never falls back to plain NTP.
+- Safely preserve the Windows Time service state across install, start, stop,
+  update and uninstall. The actual start type and running state are recorded
+  in `HKLM` before the first takeover and restored on uninstall unless Windows
+  Time was changed externally; in that case the conflict is reported and
+  nothing is overwritten. A failed service start rolls Windows Time back.
+  Older installs without a saved state keep a legacy fallback without claiming
+  an original state.
 
 ## 1.0.3
 

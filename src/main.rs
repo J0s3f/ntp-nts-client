@@ -37,10 +37,13 @@ Usage: nts-client [SERVER] [-n SAMPLES] [-t TIMEOUT_SECS] [--nts [--set] | --nts
                starts at boot. Pick its server with nts-tray.
                Logs to %ProgramData%\\nts-client\\sync.log
   --start      stop and disable Windows Time so nothing restarts it, then
-               start the service (nts-tray runs this after an admin prompt)
-  --stop       stop the service (the installer runs this before upgrading)
-  --uninstall  stop and remove the service, and set Windows Time back to
-               manual start
+               start the service; restores Windows Time if starting fails
+               (nts-tray runs this after an admin prompt)
+  --stop       stop the service (the installer runs this before upgrading);
+               keeps Windows Time and its saved original state untouched
+  --uninstall  stop and remove the service, and restore Windows Time to the
+               state saved before takeover (or manual if it was disabled by
+               an older version without a saved state)
   --auto-timezone on|off
                switch Windows' \"Set time zone automatically\" (nts-tray
                runs this after an admin prompt)
@@ -232,10 +235,7 @@ fn main() -> ExitCode {
                 println!("Removed the {:?} service", service::SERVICE_NAME);
                 ExitCode::SUCCESS
             }
-            Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::FAILURE
-            }
+            Err(e) => fail(e),
         };
     }
     if args.service {
