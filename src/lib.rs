@@ -6,6 +6,7 @@ pub mod clock;
 pub mod config;
 pub mod discipline;
 pub mod ipc;
+pub mod network_watch;
 pub mod nts;
 pub mod nts_ke;
 pub mod packet;

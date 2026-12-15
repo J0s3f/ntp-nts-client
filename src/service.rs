@@ -10,8 +10,9 @@ use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use windows_service::service::{
-    ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
-    Service, ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+    PowerEventParam, ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl,
+    ServiceExitCode, Service, ServiceInfo, ServiceStartType, ServiceState, ServiceStatus,
+    ServiceType,
 };
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
@@ -27,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::acl;
 use crate::config::{self, Config, CustomServer};
 use crate::ipc::{self, Client, Reply, Request};
+use crate::network_watch::{self, NetworkWatcher};
 use crate::policy::{PolicySource, PolicyState};
 use crate::registry::{self, Root};
 use crate::servers::{self, Protocol};
@@ -845,13 +847,27 @@ fn service_main(_start_arguments: Vec<OsString>) {
     };
 
     let (commands, command_rx) = mpsc::channel();
+    let doorbell = network_watch::doorbell();
     let stop = commands.clone();
+    let watcher_commands = commands.clone();
+    let power_doorbell = doorbell.clone();
     let handler = move |control| match control {
         ServiceControl::Stop | ServiceControl::Shutdown => {
             let _ = stop.send(Command::Stop);
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+        ServiceControl::PowerEvent(param) => {
+            let bits = match param {
+                PowerEventParam::Suspend => network_watch::SUSPEND,
+                PowerEventParam::ResumeAutomatic
+                | PowerEventParam::ResumeSuspend
+                | PowerEventParam::ResumeCritical => network_watch::RESUME,
+                _ => 0,
+            };
+            network_watch::signal(&power_doorbell, &stop, bits);
+            ServiceControlHandlerResult::NoError
+        }
         _ => ServiceControlHandlerResult::NotImplemented,
     };
     let status_handle = match service_control_handler::register(SERVICE_NAME, handler) {
@@ -947,20 +963,38 @@ fn service_main(_start_arguments: Vec<OsString>) {
         timeout: Duration::from_secs(5),
         poll: Duration::from_secs(64),
     };
-    let result = sync::run(
-        sync_config,
-        &Control::on(command_rx),
-        &status,
-        &mut |line| write_log(line),
-        || {
-            report(
-                ServiceState::Running,
-                ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
-                ServiceExitCode::Win32(0),
-            )
-            .map_err(describe)
-        },
-    );
+    let control = Control::on_with_doorbell(command_rx, doorbell.clone());
+    let result = {
+        // Network notifications are registered only after SCM registration and
+        // are optional: failures are logged and normal polling still applies.
+        let (watcher, errors) = NetworkWatcher::register(doorbell.clone(), watcher_commands);
+        for error in errors {
+            write_log(&format!(
+                "network change notifications unavailable, using polling: {error}"
+            ));
+        }
+        let result = sync::run(
+            sync_config,
+            &control,
+            &status,
+            &mut |line| write_log(line),
+            || {
+                report(
+                    ServiceState::Running,
+                    ServiceControlAccept::STOP
+                        | ServiceControlAccept::SHUTDOWN
+                        | ServiceControlAccept::POWER_EVENT,
+                    ServiceExitCode::Win32(0),
+                )
+                .map_err(describe)
+            },
+        );
+        // Cancel and synchronize with any in-flight callback before the
+        // control receiver and command channel are released.
+        drop(watcher);
+        result
+    };
+    drop(control);
     let exit_code = match result {
         Ok(()) => ServiceExitCode::Win32(0),
         Err(e) => {

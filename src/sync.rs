@@ -3,7 +3,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::Mutex;
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,6 +20,7 @@ use crate::selection::{
 };
 use crate::servers::Protocol;
 use crate::time::NtpDuration;
+use crate::network_watch::{self, Doorbell};
 use crate::{clock, nts_ke, time};
 
 /// Where log lines go
@@ -195,6 +197,9 @@ pub enum Command {
     Stop,
     /// Switch to another server without restarting
     SetSource(Candidate),
+    /// Coalesced suspend/resume/network-change notification; flags live in the
+    /// shared doorbell and are drained by [`Control::take_system_event`].
+    SystemEvent,
 }
 
 /// Lets another thread stop the loop or switch its server
@@ -202,29 +207,88 @@ pub struct Control {
     rx: Option<Receiver<Command>>,
     stopped: Cell<bool>,
     switch: RefCell<Option<Candidate>>,
+    doorbell: Option<Doorbell>,
+    pending_flags: Cell<u8>,
 }
 
 impl Control {
     /// Runs until the process ends (console: Ctrl+C)
     pub fn never() -> Self {
-        Self::new(None)
+        Self::new(None, None)
     }
 
     pub fn on(rx: Receiver<Command>) -> Self {
-        Self::new(Some(rx))
+        Self::new(Some(rx), None)
     }
 
-    fn new(rx: Option<Receiver<Command>>) -> Self {
+    /// Like [`Control::on`], additionally draining system event flags from the
+    /// shared doorbell set by the SCM handler and network watcher callbacks.
+    pub fn on_with_doorbell(rx: Receiver<Command>, doorbell: Doorbell) -> Self {
+        Self::new(Some(rx), Some(doorbell))
+    }
+
+    fn new(rx: Option<Receiver<Command>>, doorbell: Option<Doorbell>) -> Self {
         Self {
             rx,
             stopped: Cell::new(false),
             switch: RefCell::new(None),
+            doorbell,
+            pending_flags: Cell::new(0),
         }
     }
 
-    /// Sleeps for `d`, waking early on a command. Returns true if interrupted (stop or switch).
+    fn absorb_doorbell(&self) {
+        if let Some(doorbell) = &self.doorbell {
+            let bits = doorbell.swap(0, Ordering::SeqCst);
+            if bits != 0 {
+                self.pending_flags.set(self.pending_flags.get() | bits);
+            }
+        }
+    }
+
+    /// Drains commands already queued behind a wake-up so a Stop or SetSource
+    /// sent right after an event is observed without another wait cycle.
+    fn drain_queued(&self, rx: &Receiver<Command>) {
+        loop {
+            match rx.try_recv() {
+                Ok(Command::Stop) | Err(TryRecvError::Disconnected) => {
+                    self.stopped.set(true);
+                    break;
+                }
+                Ok(Command::SetSource(s)) => {
+                    if self.switch.borrow().is_none() {
+                        *self.switch.borrow_mut() = Some(s);
+                    }
+                }
+                Ok(Command::SystemEvent) => self.absorb_doorbell(),
+                Err(TryRecvError::Empty) => break,
+            }
+        }
+    }
+
+    /// Returns the coalesced suspend/resume/network-change flags collected
+    /// since the last call, if any. A burst yields one call (and one
+    /// generation bump in the engine).
+    pub fn take_system_event(&self) -> Option<u8> {
+        self.absorb_doorbell();
+        let flags = self.pending_flags.get();
+        if flags == 0 {
+            None
+        } else {
+            self.pending_flags.set(0);
+            Some(flags)
+        }
+    }
+
+    /// Sleeps for `d`, waking early on a command. Returns true if interrupted (stop, switch or system event).
     fn wait(&self, d: Duration) -> bool {
         if self.interrupted() {
+            // Absorb the doorbell and any commands already queued behind it so
+            // a Stop/SetSource sent right after an event is not delayed.
+            self.absorb_doorbell();
+            if let Some(rx) = &self.rx {
+                self.drain_queued(rx);
+            }
             return true;
         }
         let Some(rx) = &self.rx else {
@@ -243,11 +307,22 @@ impl Control {
                 self.stopped.set(true);
                 true
             }
+            Ok(Command::SystemEvent) => {
+                self.absorb_doorbell();
+                self.drain_queued(rx);
+                true
+            }
         }
     }
 
     fn interrupted(&self) -> bool {
-        self.stopped.get() || self.switch.borrow().is_some()
+        self.stopped.get()
+            || self.switch.borrow().is_some()
+            || self.pending_flags.get() != 0
+            || self
+                .doorbell
+                .as_ref()
+                .is_some_and(|d| d.load(Ordering::SeqCst) != 0)
     }
 }
 
@@ -381,6 +456,15 @@ pub fn run(
             engine.on_stop(start.elapsed().as_secs_f64(), status, log);
             break;
         }
+        handle_system_event(
+            control,
+            &mut engine,
+            &mut measurer,
+            &mut queue,
+            start,
+            status,
+            log,
+        )?;
 
         drain_probes(
             &probe_rx,
@@ -395,6 +479,17 @@ pub fn run(
             if control.wait(Duration::ZERO) {
                 queue.push_front(req);
                 break;
+            }
+            if handle_system_event(
+                control,
+                &mut engine,
+                &mut measurer,
+                &mut queue,
+                start,
+                status,
+                log,
+            )? {
+                break; // the fresh pass replaced the queue
             }
             if !engine.selection.is_pending(&req) {
                 continue;
@@ -411,6 +506,19 @@ pub fn run(
                 // Keep the request only if the command turns out to be ignored.
                 if control.wait(Duration::ZERO) {
                     queue.push_front(req);
+                    break;
+                }
+                if handle_system_event(
+                    control,
+                    &mut engine,
+                    &mut measurer,
+                    &mut queue,
+                    start,
+                    status,
+                    log,
+                )? {
+                    // A measurement that started before the event (or was
+                    // interrupted mid-burst) must never reach the discipline.
                     break;
                 }
                 let now = start.elapsed().as_secs_f64();
@@ -498,6 +606,47 @@ pub fn run(
     line(log, format_args!("Stopping, clock rate handed back to Windows"));
     set_state(status, "Stopped");
     Ok(())
+}
+
+/// Handles one coalesced suspend/resume/network-change burst if pending.
+/// Invalidates the cached session/cookies, drops queued pre-event work and
+/// lets the engine bump the generation once and start a fresh pass.
+#[allow(clippy::too_many_arguments)]
+fn handle_system_event(
+    control: &Control,
+    engine: &mut Engine<RealClock>,
+    measurer: &mut NetMeasurer,
+    queue: &mut VecDeque<selection::MeasureRequest>,
+    start: Instant,
+    status: &Mutex<Status>,
+    log: Log,
+) -> Result<bool, String> {
+    let Some(flags) = control.take_system_event() else {
+        return Ok(false);
+    };
+    let mut labels = Vec::new();
+    if flags & network_watch::SUSPEND != 0 {
+        labels.push("suspend");
+    }
+    if flags & network_watch::RESUME != 0 {
+        labels.push("resume");
+    }
+    if flags & network_watch::NETWORK != 0 {
+        labels.push("network change");
+    }
+    line(
+        log,
+        format_args!(
+            "system event ({}): discarding sessions and in-flight measurements, rechecking sources",
+            labels.join(", ")
+        ),
+    );
+    measurer.reset();
+    queue.clear();
+    let now = start.elapsed().as_secs_f64();
+    let more = engine.on_interruption(now, status, log)?;
+    queue.extend(more);
+    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -988,14 +1137,24 @@ impl<C: ClockSink> Engine<C> {
         result
     }
 
+    /// A coalesced suspend/resume/network-change burst: bump the generation
+    /// once (stale in-flight results are discarded), drop path/phase history
+    /// while keeping the calibrated frequency, and let selection start one
+    /// fresh pass (normal retry/backoff applies if the network is still down).
     #[allow(dead_code)]
-    pub(crate) fn on_network_changed(
+    pub(crate) fn on_interruption(
         &mut self,
         now: f64,
         status: &Mutex<Status>,
         log: Log,
     ) -> Result<Vec<selection::MeasureRequest>, String> {
         self.generation = self.generation.wrapping_add(1);
+        let rate = self.discipline.clear_history();
+        self.clock.set_rate(rate)?;
+        if let Ok(mut st) = status.lock() {
+            st.freq_ppm = self.discipline.freq().map(|f| f * 1e6);
+            st.rate_ppm = Some(rate * 1e6);
+        }
         let actions = self.selection.handle(Event::NetworkChanged {
             now,
             generation: self.generation,
@@ -1003,6 +1162,16 @@ impl<C: ClockSink> Engine<C> {
         let result = self.dispatch(actions, None, status, log);
         self.update_runtime_status(now, status, log);
         result
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn on_network_changed(
+        &mut self,
+        now: f64,
+        status: &Mutex<Status>,
+        log: Log,
+    ) -> Result<Vec<selection::MeasureRequest>, String> {
+        self.on_interruption(now, status, log)
     }
 
     fn dispatch(
@@ -1945,4 +2114,237 @@ mod tests {
         assert!(engine.clock().steps.is_empty());
         assert_eq!(status.lock().unwrap().selection_state.as_deref(), Some("synchronized"));
     }
+
+    #[test]
+    fn doorbell_burst_wakes_once_and_queued_stop_or_switch_is_drained() {
+        let (tx, rx) = mpsc::channel();
+        let db = network_watch::doorbell();
+        let control = Control::on_with_doorbell(rx, db.clone());
+        for bits in [
+            network_watch::NETWORK,
+            network_watch::NETWORK,
+            network_watch::SUSPEND,
+            network_watch::RESUME,
+        ] {
+            network_watch::signal(&db, &tx, bits);
+        }
+        assert!(control.wait(Duration::from_millis(50)));
+        assert_eq!(
+            control.take_system_event(),
+            Some(network_watch::NETWORK | network_watch::SUSPEND | network_watch::RESUME)
+        );
+        assert_eq!(control.take_system_event(), None);
+        assert!(!control.stopped.get());
+
+        // Stop queued right after an event is drained in the same wake-up.
+        network_watch::signal(&db, &tx, network_watch::RESUME);
+        tx.send(Command::Stop).unwrap();
+        assert!(control.wait(Duration::from_millis(50)));
+        assert!(control.stopped.get());
+
+        // SetSource queued after an event is likewise observed immediately.
+        let (tx2, rx2) = mpsc::channel();
+        let db2 = network_watch::doorbell();
+        let control2 = Control::on_with_doorbell(rx2, db2.clone());
+        network_watch::signal(&db2, &tx2, network_watch::NETWORK);
+        let source = candidate("new", "new.example.org");
+        tx2.send(Command::SetSource(source.clone())).unwrap();
+        assert!(control2.wait(Duration::from_millis(50)));
+        assert_eq!(control2.switch.borrow().as_ref(), Some(&source));
+        assert_eq!(
+            control2.take_system_event(),
+            Some(network_watch::NETWORK)
+        );
+    }
+
+    #[test]
+    fn suspend_resume_with_late_network_backs_off_keeps_frequency_and_discards_stale() {
+        let cfg = config(vec![
+            candidate("home", "192.0.2.10"),
+            candidate("travel", "nts.example.org"),
+        ]);
+        let (mut engine, first, status) = new_engine(&cfg);
+        let _ = result(&mut engine, &status, 0.0, &first[0], CycleOutcome::Valid(sample(0.0), 0.0));
+        let req2 = engine.on_tick(64.0, &status, &mut |_| {}).unwrap();
+        assert_eq!(req2.len(), 1);
+        let _ = result(&mut engine, &status, 64.0, &req2[0], CycleOutcome::Valid(sample(3.0), 64.0));
+        let freq = engine.discipline.freq().expect("frequency calibrated");
+        let old = engine.on_tick(128.0, &status, &mut |_| {}).unwrap();
+        assert_eq!(old.len(), 1);
+        let old_gen = old[0].generation;
+
+        // Suspend + Resume + network change are drained as one coalesced burst.
+        let fresh = engine.on_interruption(130.0, &status, &mut |_| {}).unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].purpose, Purpose::Active);
+        assert_eq!(fresh[0].candidate, 0);
+        assert_eq!(fresh[0].generation, old_gen + 1);
+        assert_eq!(engine.discipline.freq(), Some(freq), "frequency preserved");
+        assert_eq!(engine.discipline.rate(), freq, "phase correction dropped");
+        assert_eq!(engine.clock().rates.last().copied(), Some(freq));
+        assert!(engine.clock().steps.is_empty());
+
+        // A pre-event measurement never applies, even with a huge offset.
+        let stale = result(&mut engine, &status, 131.0, &old[0], CycleOutcome::Valid(sample(900.0), 131.0));
+        assert!(stale.is_empty());
+        assert!(engine.clock().steps.is_empty());
+        assert_eq!(engine.discipline.freq(), Some(freq));
+
+        // Network still down: one reconnect attempt, then F's normal backoff
+        // (no immediate retry and no KE storm).
+        let failed = result(
+            &mut engine,
+            &status,
+            131.0,
+            &fresh[0],
+            CycleOutcome::Failed(FailureKind::Timeout),
+        );
+        assert!(failed.is_empty());
+        assert!(engine.on_tick(132.0, &status, &mut |_| {}).unwrap().is_empty());
+        let retry_at = engine.snapshot().next_check.expect("retry scheduled");
+        assert!(retry_at > 132.0, "backoff, not immediate hammering");
+        let retry = engine.on_tick(retry_at, &status, &mut |_| {}).unwrap();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].candidate, 0);
+
+        // Network becomes available late: only the post-event sample applies
+        // and drift is measured from post-event points only.
+        let _ = result(&mut engine, &status, retry_at + 5.0, &retry[0], CycleOutcome::Valid(sample(5.0), retry_at + 5.0));
+        assert!(engine.clock().steps.is_empty());
+        assert_eq!(engine.discipline.freq(), Some(freq));
+        assert!((engine.discipline.rate() - (freq + 0.005 / (4.0 * 64.0))).abs() < 1e-11);
+        assert_eq!(status.lock().unwrap().active_id.as_deref(), Some("home"));
+    }
+
+    #[test]
+    fn network_change_sequences_isolate_history_and_keep_failover() {
+        let cfg = config(vec![
+            candidate("home", "192.0.2.10"),
+            candidate("travel", "nts.example.org"),
+        ]);
+        let (mut engine, first, status) = new_engine(&cfg);
+        let _ = result(&mut engine, &status, 0.0, &first[0], CycleOutcome::Valid(sample(0.0), 0.0));
+        let req2 = engine.on_tick(64.0, &status, &mut |_| {}).unwrap();
+        let _ = result(&mut engine, &status, 64.0, &req2[0], CycleOutcome::Valid(sample(3.0), 64.0));
+        let freq = engine.discipline.freq().expect("frequency calibrated");
+
+        // Fail over to travel (two timeout cycles on home).
+        let home = engine.on_tick(128.0, &status, &mut |_| {}).unwrap();
+        let _ = result(
+            &mut engine,
+            &status,
+            128.0,
+            &home[0],
+            CycleOutcome::Failed(FailureKind::Timeout),
+        );
+        let retry_at = engine.snapshot().next_check.unwrap();
+        let home2 = engine.on_tick(retry_at, &status, &mut |_| {}).unwrap();
+        let travel = result(
+            &mut engine,
+            &status,
+            retry_at,
+            &home2[0],
+            CycleOutcome::Failed(FailureKind::Timeout),
+        );
+        assert_eq!(travel.len(), 1);
+        assert_eq!(travel[0].candidate, 1);
+        let probe_home = result(&mut engine, &status, retry_at, &travel[0], CycleOutcome::Valid(sample(4.0), retry_at));
+        assert_eq!(probe_home.len(), 1);
+        assert_eq!(probe_home[0].purpose, Purpose::Probe);
+        assert_eq!(status.lock().unwrap().active_id.as_deref(), Some("travel"));
+
+        // WLAN -> Hotspot -> LAN change while a probe is in flight.
+        let after_net = engine
+            .on_interruption(retry_at + 1.0, &status, &mut |_| {})
+            .unwrap();
+        assert_eq!(after_net.len(), 1);
+        assert_eq!(after_net[0].candidate, 0);
+        assert_eq!(after_net[0].purpose, Purpose::Active);
+        assert_eq!(after_net[0].generation, probe_home[0].generation + 1);
+        assert_eq!(engine.discipline.freq(), Some(freq));
+        assert_eq!(engine.discipline.rate(), freq);
+        assert_eq!(
+            engine.snapshot().switch_reason,
+            Some(selection::SwitchReason::NetworkChanged)
+        );
+        // Pre-change probe evidence is stale and cannot trigger recovery/step.
+        let stale_probe = result(&mut engine, &status, retry_at + 2.0, &probe_home[0], CycleOutcome::Valid(sample(800.0), retry_at + 2.0));
+        assert!(stale_probe.is_empty());
+        assert!(engine.clock().steps.is_empty());
+
+        // First post-change active measurement is applied with clean history.
+        let _ = result(&mut engine, &status, retry_at + 2.0, &after_net[0], CycleOutcome::Valid(sample(2.0), retry_at + 2.0));
+        assert!(engine.clock().steps.is_empty());
+        assert_eq!(engine.discipline.freq(), Some(freq));
+        assert!(
+            (engine.discipline.rate() - (freq + 0.002 / (4.0 * 64.0))).abs() < 1e-11,
+            "path bias from the old network is not mixed in"
+        );
+        assert_eq!(status.lock().unwrap().active_id.as_deref(), Some("home"));
+
+        // VPN change while a measurement is in flight: stale result discarded.
+        let pending = engine
+            .on_tick(retry_at + 66.0, &status, &mut |_| {})
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        let vpn = engine
+            .on_interruption(retry_at + 67.0, &status, &mut |_| {})
+            .unwrap();
+        assert_eq!(vpn.len(), 1);
+        assert_eq!(vpn[0].candidate, 0);
+        assert_eq!(vpn[0].generation, pending[0].generation + 1);
+        let stale = result(&mut engine, &status, retry_at + 68.0, &pending[0], CycleOutcome::Valid(sample(700.0), retry_at + 68.0));
+        assert!(stale.is_empty());
+        assert!(engine.clock().steps.is_empty());
+        let _ = result(&mut engine, &status, retry_at + 68.0, &vpn[0], CycleOutcome::Valid(sample(1.0), retry_at + 68.0));
+        assert_eq!(engine.discipline.freq(), Some(freq));
+
+        // Failover selection still works after the network events.
+        let fail_after = retry_at + 140.0;
+        let p = engine
+            .on_tick(fail_after, &status, &mut |_| {})
+            .unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].candidate, 0);
+        let _ = result(
+            &mut engine,
+            &status,
+            fail_after,
+            &p[0],
+            CycleOutcome::Failed(FailureKind::Timeout),
+        );
+        let retry2 = engine.snapshot().next_check.unwrap();
+        let p2 = engine.on_tick(retry2, &status, &mut |_| {}).unwrap();
+        let failover = result(
+            &mut engine,
+            &status,
+            retry2,
+            &p2[0],
+            CycleOutcome::Failed(FailureKind::Timeout),
+        );
+        assert_eq!(failover.len(), 1);
+        assert_eq!(failover[0].candidate, 1);
+        assert_eq!(failover[0].purpose, Purpose::Active);
+    }
+
+    #[test]
+    fn stop_during_backoff_is_terminal_and_discards_late_results() {
+        let cfg = config(vec![candidate("only", "192.0.2.10")]);
+        let (mut engine, first, status) = new_engine(&cfg);
+        let _ = result(
+            &mut engine,
+            &status,
+            0.0,
+            &first[0],
+            CycleOutcome::Failed(FailureKind::Timeout),
+        );
+        assert_eq!(engine.snapshot().state, selection::State::Holdover);
+        engine.on_stop(1.0, &status, &mut |_| {});
+        assert!(engine.snapshot().stopped);
+        assert!(engine.on_tick(64.0, &status, &mut |_| {}).unwrap().is_empty());
+        let late = result(&mut engine, &status, 65.0, &first[0], CycleOutcome::Valid(sample(500.0), 65.0));
+        assert!(late.is_empty());
+        assert!(engine.clock().steps.is_empty());
+    }
+
 }

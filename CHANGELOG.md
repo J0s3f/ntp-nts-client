@@ -74,6 +74,16 @@ tray's "What's new" link opens.
   requests are discarded, and switching sources preserves frequency while
   isolating path/phase history and sessions/cookies. Legacy single-source mode
   is unchanged.
+- Reacquire time after suspend/resume and network changes: the service
+  subscribes to Windows power events and IP interface/address notifications
+  (falling back to normal polling if registration fails). Event callbacks only
+  set a coalescing doorbell and enqueue one wake-up; event storms are bundled.
+  A burst discards cached sessions/cookies and in-flight measurements via a
+  new generation, clears path/phase history while keeping the calibrated
+  frequency, and reconnects once. A measurement interval spanning the
+  interruption is never used as drift, only post-event validated samples reach
+  the discipline, and an unavailable network keeps the normal selection
+  backoff. Windows notifications are cancelled and synchronized on shutdown.
 
 ## 1.0.3
 

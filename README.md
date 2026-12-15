@@ -235,6 +235,30 @@ and searches in priority order within the same pass:
 - Legacy mode (no policy) still uses a single configured server with the
   existing behaviour: no failover, normal poll retry and holdover.
 
+### Sleep/Resume and Network Changes
+
+The service subscribes to Windows power events (suspend/resume) and IP
+interface/address change notifications. Callbacks only record a coalesced
+flag and wake the sync loop once per burst; all draining, invalidation and
+reconnection happen in the sync loop itself.
+
+- On suspend, resume or a network change, cached sessions and NTS cookies are
+  discarded, in-flight measurements are invalidated via a new generation
+  (their results can never reach the clock discipline), and DNS/KE and the
+  network path are resolved again on the next connection.
+- The discipline clears its path/phase history across the interruption but
+  keeps the calibrated oscillator frequency; a measurement interval spanning
+  suspend/resume or a path change is never interpreted as drift. The applied
+  rate becomes frequency-only until fresh post-event samples arrive.
+- The service reconnects once per coalesced burst. If the network is still
+  unavailable, the normal selection retry/backoff applies (no unbounded
+  KE/measurement burst and no blanket poll-rate increase). Only post-event
+  authenticated, validated samples are applied; legacy single-source behaviour
+  and managed failover/recovery remain unchanged.
+- If IP change notifications cannot be registered, the failure is logged and
+  regular polling continues without them. Registrations are cancelled and
+  synchronized with in-flight callbacks before the sync loop shuts down.
+
 On new installs and upgrades, the installer's `--install` step applies
 protected Windows ACLs to the data directory, `trust`, and an existing
 `policy.json`: SYSTEM and Administrators have full control (and ownership when
