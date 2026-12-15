@@ -62,7 +62,7 @@ struct CallbackContext {
 /// loop still polls normally without notifications.
 pub struct NetworkWatcher {
     handles: Vec<HANDLE>,
-    _ctx: Arc<CallbackContext>,
+    ctx: Arc<CallbackContext>,
 }
 
 impl NetworkWatcher {
@@ -106,13 +106,16 @@ impl NetworkWatcher {
             ));
         }
 
-        (
-            Self {
-                handles,
-                _ctx: ctx,
-            },
-            errors,
-        )
+        (Self { handles, ctx }, errors)
+    }
+
+    fn cancel_all(&mut self, mut cancel: impl FnMut(HANDLE) -> u32) -> bool {
+        let mut cancelled = true;
+        for handle in self.handles.drain(..) {
+            // Still cancel the other registration if the first one fails.
+            cancelled &= cancel(handle) == NO_ERROR;
+        }
+        cancelled
     }
 
     /// Number of active Windows notifications (0..=2), used by tests.
@@ -124,14 +127,11 @@ impl NetworkWatcher {
 
 impl Drop for NetworkWatcher {
     fn drop(&mut self) {
-        // Never called from a callback. Cancellation synchronizes with any
-        // callback already running, and `_ctx` outlives this loop.
-        for handle in self.handles.drain(..) {
-            if unsafe { CancelMibChangeNotify2(handle) } != NO_ERROR {
-                // Windows may still call us. Retain the context until process
-                // exit rather than leave a dangling pointer in the registration.
-                std::mem::forget(Arc::clone(&self._ctx));
-            }
+        // Successful cancellation waits for callbacks. On failure Windows
+        // may still call us with the raw context pointer, so retain one
+        // reference for the process lifetime rather than free it on shutdown.
+        if !self.cancel_all(|handle| unsafe { CancelMibChangeNotify2(handle) }) {
+            std::mem::forget(Arc::clone(&self.ctx));
         }
     }
 }
@@ -214,6 +214,22 @@ mod tests {
         signal(&doorbell, &tx, 0);
         assert_eq!(doorbell.load(Ordering::SeqCst), 0);
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn failed_cancellation_is_not_masked_by_the_other_registration() {
+        let (tx, _rx) = mpsc::channel();
+        let mut watcher = NetworkWatcher {
+            handles: vec![ptr::null_mut(); 2],
+            ctx: Arc::new(CallbackContext { doorbell: doorbell(), tx }),
+        };
+        let mut calls = 0;
+        let cancelled = watcher.cancel_all(|_| {
+            calls += 1;
+            if calls == 1 { 1 } else { NO_ERROR }
+        });
+        assert_eq!(calls, 2);
+        assert!(!cancelled);
     }
 
     #[test]

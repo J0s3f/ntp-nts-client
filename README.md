@@ -106,12 +106,16 @@ pipe rights. It prints:
 - **Mode**: `managed` (policy.json controls the source) or `legacy`
   (`config.json`), consistent with the reply's `managed` flag.
 - **Favorite**, **active** and **last successful** source IDs. `active` is
-  the source whose authenticated measurement was actually applied to the
-  clock, never the last probe, NTS-KE, TLS or configuration attempt.
+  the source whose validated measurement reached the clock discipline,
+  never the last probe, NTS-KE, TLS or configuration attempt. This does not
+  mean the clock was stepped: see **Correction state** below.
 - **Selection state**: `searching`, `synchronized`, `fallback`, `holdover` or
   `error`.
+- **Correction state**: `synchronized`, `measuring`,
+  `pending-large-correction`, `manual-needed` or `holdover`, independent of
+  source selection so a large unconfirmed offset is never reported as synced.
 - **Last valid age** in seconds (monotonic, not derived from the wall clock,
-  so it keeps growing during an outage; absent before the first authenticated
+  so it keeps growing during an outage; absent before the first valid
   measurement).
 - **Phase offset** in milliseconds, positive when the local clock is behind
   the server; **RTT** in milliseconds (NTP round-trip delay).
@@ -235,6 +239,43 @@ and searches in priority order within the same pass:
 - Legacy mode (no policy) still uses a single configured server with the
   existing behaviour: no failover, normal poll retry and holdover.
 
+### Clock Corrections and Step Safety
+
+The discipline keeps its existing tuning unless a measured trace shows a
+benefit: default poll 64 s (minimum 16 s), loop time constant `4 * poll`,
+slew limit 500 ppm, frequency window 16 points, and the 128 ms step threshold
+are unchanged. Offsets up to 128 ms are corrected gently by slewing.
+
+- **Large corrections require confirmation.** An offset above 128 ms is not
+  applied immediately. The service waits for three consecutive, consistent
+  measurements of the same source (each within 64 ms of the
+  first pending value). Until then the state is `Pending large correction` /
+  `pending-large-correction`, the clock is neither stepped nor slewed by the
+  large offset, and only the calibrated frequency correction (if any) is
+  applied. A single outlier, an inconsistent measurement, a holdover, a
+  source change or a suspend/resume interruption resets the pending streak.
+- **Bounded automatic steps.** Once confirmed, one step corrects the offset.
+  Steps work in both directions: a positive offset (local clock behind)
+  advances the clock; a negative offset moves it backward. Running
+  applications, timers and logs can observe a wall-clock jump, which is why
+  single outliers never trigger one and large steps are deferred.
+- **Manual correction hint.** Offsets beyond ±1 hour are treated as a grossly
+  wrong clock: the service never steps automatically, reports
+  `Manual correction needed` / `manual-needed` (tray shows a warning) and logs
+  a hint to set the clock manually (for example via Windows date/time
+  settings). After manual correction, the service keeps the calibrated
+  frequency but starts a fresh drift measurement window.
+- **Frequency isolation.** Suspend/resume, network changes and source changes
+  keep the calibrated frequency but drop path/phase history, so intervals
+  spanning those boundaries are never inferred as drift. Holdover applies the
+  calibrated frequency only, with no phase continuation; the stop/Ctrl+C
+  `RateGuard` still resets the rate.
+- **Authentication follows the configured protocol.** NTS sources require
+  authenticated measurements and never fall back to plain NTP. An explicitly
+  selected legacy plain-NTP source uses the same step limits and confirmation
+  rules, but its measurements are **not authenticated**. Repeated agreement
+  cannot protect against forged replies.
+
 ### Sleep/Resume and Network Changes
 
 The service subscribes to Windows power events (suspend/resume) and IP
@@ -249,12 +290,13 @@ reconnection happen in the sync loop itself.
 - The discipline clears its path/phase history across the interruption but
   keeps the calibrated oscillator frequency; a measurement interval spanning
   suspend/resume or a path change is never interpreted as drift. The applied
-  rate becomes frequency-only until fresh post-event samples arrive.
+  rate becomes frequency-only until fresh post-event samples arrive. While
+  reconnecting, the tray shows `Connecting` rather than the old clock state.
 - The service reconnects once per coalesced burst. If the network is still
   unavailable, the normal selection retry/backoff applies (no unbounded
   KE/measurement burst and no blanket poll-rate increase). Only post-event
-  authenticated, validated samples are applied; legacy single-source behaviour
-  and managed failover/recovery remain unchanged.
+  validated samples are applied; legacy single-source behaviour and managed
+  failover/recovery remain unchanged.
 - If IP change notifications cannot be registered, the failure is logged and
   regular polling continues without them. Registrations are cancelled and
   synchronized with in-flight callbacks before the sync loop shuts down.

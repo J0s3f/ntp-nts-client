@@ -12,7 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::client::{fmt_host_port, query_with, resolve, ClientError, Plain, Protection, Sample};
-use crate::discipline::{Action as DisciplineAction, Discipline};
+use crate::discipline::{
+    Action as DisciplineAction, Discipline, MAX_AUTO_STEP, STEP_CONFIRM_COUNT,
+};
 use crate::nts::{NtsError, NtsSession};
 use crate::nts_ke::{KeError, TrustContext};
 use crate::selection::{
@@ -148,6 +150,11 @@ pub struct Status {
     /// searching / synchronized / fallback / holdover / error
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_state: Option<String>,
+    /// Clock-discipline state: synchronized / measuring /
+    /// pending-large-correction / manual-needed / holdover. Independent of
+    /// selection so a large pending correction is never shown as synced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correction_state: Option<String>,
     /// Reason for the last selection switch (sanitized, bounded)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switch_reason: Option<String>,
@@ -246,24 +253,28 @@ impl Control {
         }
     }
 
-    /// Drains commands already queued behind a wake-up so a Stop or SetSource
-    /// sent right after an event is observed without another wait cycle.
-    fn drain_queued(&self, rx: &Receiver<Command>) {
-        loop {
-            match rx.try_recv() {
-                Ok(Command::Stop) | Err(TryRecvError::Disconnected) => {
-                    self.stopped.set(true);
-                    break;
+    fn accept(&self, command: Command) {
+        match command {
+            Command::Stop => self.stopped.set(true),
+            // The service saves each change before sending it. The last
+            // queued source, not the first, matches the persisted config.
+            Command::SetSource(source) => *self.switch.borrow_mut() = Some(source),
+            Command::SystemEvent => self.absorb_doorbell(),
+        }
+    }
+
+    fn drain_queued(&self) {
+        if let Some(rx) = &self.rx {
+            while !self.stopped.get() {
+                match rx.try_recv() {
+                    Ok(command) => self.accept(command),
+                    Err(TryRecvError::Disconnected) => self.stopped.set(true),
+                    Err(TryRecvError::Empty) => break,
                 }
-                Ok(Command::SetSource(s)) => {
-                    if self.switch.borrow().is_none() {
-                        *self.switch.borrow_mut() = Some(s);
-                    }
-                }
-                Ok(Command::SystemEvent) => self.absorb_doorbell(),
-                Err(TryRecvError::Empty) => break,
             }
         }
+        // A callback sets its flags before sending the wake-up.
+        self.absorb_doorbell();
     }
 
     /// Returns the coalesced suspend/resume/network-change flags collected
@@ -282,47 +293,36 @@ impl Control {
 
     /// Sleeps for `d`, waking early on a command. Returns true if interrupted (stop, switch or system event).
     fn wait(&self, d: Duration) -> bool {
-        if self.interrupted() {
-            // Absorb the doorbell and any commands already queued behind it so
-            // a Stop/SetSource sent right after an event is not delayed.
-            self.absorb_doorbell();
-            if let Some(rx) = &self.rx {
-                self.drain_queued(rx);
-            }
-            return true;
-        }
         let Some(rx) = &self.rx else {
             if !d.is_zero() {
                 sleep(d);
             }
             return false;
         };
-        match rx.recv_timeout(d) {
-            Err(RecvTimeoutError::Timeout) => false,
-            Ok(Command::SetSource(s)) => {
-                *self.switch.borrow_mut() = Some(s);
-                true
+        let start = Instant::now();
+        loop {
+            if self.interrupted() {
+                return true;
             }
-            Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => {
-                self.stopped.set(true);
-                true
+            // A wake-up for flags drained during I/O may arrive late. It
+            // must neither truncate the next burst nor restart this wait.
+            let remaining = d.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return false;
             }
-            Ok(Command::SystemEvent) => {
-                self.absorb_doorbell();
-                self.drain_queued(rx);
-                true
+            match rx.recv_timeout(remaining) {
+                Ok(command) => self.accept(command),
+                Err(RecvTimeoutError::Disconnected) => self.stopped.set(true),
+                Err(RecvTimeoutError::Timeout) => return false,
             }
         }
     }
 
     fn interrupted(&self) -> bool {
+        self.drain_queued();
         self.stopped.get()
             || self.switch.borrow().is_some()
             || self.pending_flags.get() != 0
-            || self
-                .doorbell
-                .as_ref()
-                .is_some_and(|d| d.load(Ordering::SeqCst) != 0)
     }
 }
 
@@ -433,16 +433,20 @@ pub fn run(
     let mut queue: VecDeque<selection::MeasureRequest> = first.into();
     let (probe_tx, probe_rx) = mpsc::channel::<ProbeDone>();
 
-    loop {
+    'run: loop {
+        control.drain_queued();
+        if control.stopped.get() {
+            engine.on_stop(start.elapsed().as_secs_f64(), status, log);
+            break;
+        }
         if let Some(new) = control.switch.borrow_mut().take() {
             if engine.candidates().len() == 1 {
-                if new != engine.candidates()[0] {
-                    measurer.reset();
-                    queue.clear();
-                    let now = start.elapsed().as_secs_f64();
-                    let more = engine.on_reconfigure(now, vec![new], status, log)?;
-                    queue.extend(more);
-                }
+                measurer.reset();
+                // A rapid A -> B -> A switch may have cancelled an in-flight
+                // request even though the final source identity is unchanged.
+                queue.clear();
+                let now = start.elapsed().as_secs_f64();
+                queue.extend(engine.on_reconfigure(now, vec![new], status, log)?);
             } else {
                 line(
                     log,
@@ -451,10 +455,6 @@ pub fn run(
                     ),
                 );
             }
-        }
-        if control.stopped.get() {
-            engine.on_stop(start.elapsed().as_secs_f64(), status, log);
-            break;
         }
         handle_system_event(
             control,
@@ -476,20 +476,10 @@ pub fn run(
         )?;
 
         while let Some(req) = queue.pop_front() {
-            if control.wait(Duration::ZERO) {
+            if control.interrupted() {
+                // Keep the request in case the command turns out to be ignored.
                 queue.push_front(req);
-                break;
-            }
-            if handle_system_event(
-                control,
-                &mut engine,
-                &mut measurer,
-                &mut queue,
-                start,
-                status,
-                log,
-            )? {
-                break; // the fresh pass replaced the queue
+                continue 'run;
             }
             if !engine.selection.is_pending(&req) {
                 continue;
@@ -502,24 +492,13 @@ pub fn run(
                 for message in cycle.logs {
                     line(log, format_args!("{message}"));
                 }
-                // A stop or switch can arrive during the final blocking query.
-                // Keep the request only if the command turns out to be ignored.
-                if control.wait(Duration::ZERO) {
+                // Also check commands sent during the last blocking query,
+                // when no inter-sample wait remains to observe them. The
+                // result is discarded; the request is measured again only if
+                // the command is ignored.
+                if control.interrupted() {
                     queue.push_front(req);
-                    break;
-                }
-                if handle_system_event(
-                    control,
-                    &mut engine,
-                    &mut measurer,
-                    &mut queue,
-                    start,
-                    status,
-                    log,
-                )? {
-                    // A measurement that started before the event (or was
-                    // interrupted mid-burst) must never reach the discipline.
-                    break;
+                    continue 'run;
                 }
                 let now = start.elapsed().as_secs_f64();
                 let more = engine.on_result(
@@ -549,13 +528,6 @@ pub fn run(
                     });
                 });
             }
-        }
-
-        if control.stopped.get() || control.switch.borrow().is_some() {
-            continue;
-        }
-        if !queue.is_empty() {
-            continue;
         }
 
         let now = start.elapsed().as_secs_f64();
@@ -620,9 +592,9 @@ fn handle_system_event(
     start: Instant,
     status: &Mutex<Status>,
     log: Log,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let Some(flags) = control.take_system_event() else {
-        return Ok(false);
+        return Ok(());
     };
     let mut labels = Vec::new();
     if flags & network_watch::SUSPEND != 0 {
@@ -646,7 +618,7 @@ fn handle_system_event(
     let now = start.elapsed().as_secs_f64();
     let more = engine.on_interruption(now, status, log)?;
     queue.extend(more);
-    Ok(true)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1032,6 +1004,9 @@ impl<C: ClockSink> Engine<C> {
             announced: None,
             last_logged_selection: None,
         };
+        if let Ok(mut st) = status.lock() {
+            st.correction_state = Some("measuring".into());
+        }
         let measures = engine.dispatch(actions, None, status, log)?;
         engine.update_runtime_status(now, status, log);
         Ok((engine, measures))
@@ -1151,14 +1126,22 @@ impl<C: ClockSink> Engine<C> {
         self.generation = self.generation.wrapping_add(1);
         let rate = self.discipline.clear_history();
         self.clock.set_rate(rate)?;
-        if let Ok(mut st) = status.lock() {
-            st.freq_ppm = self.discipline.freq().map(|f| f * 1e6);
-            st.rate_ppm = Some(rate * 1e6);
-        }
         let actions = self.selection.handle(Event::NetworkChanged {
             now,
             generation: self.generation,
         });
+        if let Ok(mut st) = status.lock() {
+            st.freq_ppm = self.discipline.freq().map(|f| f * 1e6);
+            st.rate_ppm = Some(rate * 1e6);
+            if actions.is_empty() {
+                // Every source is still cooling down.
+                st.state = "No replies, holding frequency".into();
+                st.correction_state = Some("holdover".into());
+            } else {
+                st.state = "Connecting".into();
+                st.correction_state = Some("measuring".into());
+            }
+        }
         let result = self.dispatch(actions, None, status, log);
         self.update_runtime_status(now, status, log);
         result
@@ -1197,6 +1180,7 @@ impl<C: ClockSink> Engine<C> {
                             self.clock.set_rate(rate)?;
                             if let Ok(mut st) = status.lock() {
                                 st.rate_ppm = Some(rate * 1e6);
+                                st.correction_state = Some("measuring".into());
                             }
                         }
                         if source_changed {
@@ -1268,6 +1252,7 @@ impl<C: ClockSink> Engine<C> {
         line(log, format_args!("no valid replies, holding frequency"));
         if let Ok(mut st) = status.lock() {
             st.state = "No replies, holding frequency".into();
+            st.correction_state = Some("holdover".into());
             st.freq_ppm = self.discipline.freq().map(|f| f * 1e6);
             st.rate_ppm = Some(rate * 1e6);
         }
@@ -1288,6 +1273,8 @@ impl<C: ClockSink> Engine<C> {
         if let DisciplineAction::Step(_) = action {
             self.clock.step(sample.offset)?;
         }
+        // Pending/manual states leave the calibrated frequency applied and
+        // never apply the unconfirmed large offset as a phase correction.
         self.clock.set_rate(self.discipline.rate())?;
 
         let freq = match self.discipline.freq() {
@@ -1299,6 +1286,14 @@ impl<C: ClockSink> Engine<C> {
             DisciplineAction::Slew => {
                 format!("rate {:+8.3} ppm", self.discipline.rate() * 1e6)
             }
+            DisciplineAction::Pending {
+                confirmations, ..
+            } => format!(
+                "large correction pending ({confirmations}/{STEP_CONFIRM_COUNT} consistent); not applied"
+            ),
+            DisciplineAction::ManualNeeded { .. } => format!(
+                "manual correction needed: offset exceeds +/-{MAX_AUTO_STEP:.0} s safe automatic step limit; not stepped"
+            ),
         };
         line(
             log,
@@ -1312,11 +1307,21 @@ impl<C: ClockSink> Engine<C> {
         if let Ok(mut st) = status.lock() {
             st.state = match action {
                 DisciplineAction::Step(_) => "Stepped the clock".into(),
+                DisciplineAction::Pending { .. } => "Pending large correction".into(),
+                DisciplineAction::ManualNeeded { .. } => "Manual correction needed".into(),
                 DisciplineAction::Slew if self.discipline.freq().is_none() => {
                     "Measuring drift".into()
                 }
                 DisciplineAction::Slew => "Synced".into(),
             };
+            st.correction_state = Some(match action {
+                DisciplineAction::Step(_) => "synchronized",
+                DisciplineAction::Slew if self.discipline.freq().is_none() => "measuring",
+                DisciplineAction::Slew => "synchronized",
+                DisciplineAction::Pending { .. } => "pending-large-correction",
+                DisciplineAction::ManualNeeded { .. } => "manual-needed",
+            }
+            .into());
             st.last_sync = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .ok()
@@ -1699,23 +1704,154 @@ mod tests {
         );
 
         // The fresh active measurement of the favorite is the one applied.
+        // It is a small offset, so it is slewed and never stepped.
         let _ = result(
             &mut engine,
             &status,
             deadline,
             &recovery[0],
-            CycleOutcome::Valid(sample(200.0), deadline),
+            CycleOutcome::Valid(sample(20.0), deadline),
         );
-        assert_eq!(engine.clock().steps.len(), 1);
-        assert!((engine.clock().steps[0] - 0.2).abs() < 1e-9);
+        assert!(engine.clock().steps.is_empty());
         let st = status.lock().unwrap();
         assert_eq!(st.host, "192.0.2.10");
         assert_eq!(st.favorite_id.as_deref(), Some("home"));
         assert_eq!(st.active_id.as_deref(), Some("home"));
         assert_eq!(st.last_success_id.as_deref(), Some("home"));
         assert_eq!(st.selection_state.as_deref(), Some("synchronized"));
+        assert_eq!(st.correction_state.as_deref(), Some("measuring"));
         assert_eq!(st.switch_reason.as_deref(), Some("higher-priority-recovered"));
-        assert!((st.offset_ms.unwrap() - 200.0).abs() < 0.01);
+        assert!((st.offset_ms.unwrap() - 20.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn large_correction_is_deferred_and_status_never_claims_sync() {
+        let cfg = config(vec![candidate("home", "192.0.2.10")]);
+        let (mut engine, first, status) = new_engine(&cfg);
+        let mut logs = Vec::new();
+        let req = first[0].clone();
+        let _ = engine
+            .on_result(
+                0.0,
+                req.request_id,
+                req.generation,
+                req.candidate,
+                CycleOutcome::Valid(sample(200.0), 0.0),
+                &status,
+                &mut |l| logs.push(l.to_string()),
+            )
+            .unwrap();
+        assert!(engine.clock().steps.is_empty(), "not stepped on first sample");
+        assert_eq!(engine.clock().rates.last().copied(), Some(0.0));
+        {
+            let st = status.lock().unwrap();
+            assert_eq!(st.state, "Pending large correction");
+            assert_eq!(
+                st.correction_state.as_deref(),
+                Some("pending-large-correction")
+            );
+            assert_eq!(st.selection_state.as_deref(), Some("synchronized"));
+        }
+        assert!(logs.iter().any(|l| l.contains("pending")));
+        assert!(!logs.iter().any(|l| l.contains("stepped")));
+
+        let req2 = engine.on_tick(64.0, &status, &mut |_| {}).unwrap();
+        let _ = result(&mut engine, &status, 64.0, &req2[0], CycleOutcome::Valid(sample(200.0), 64.0));
+        assert!(engine.clock().steps.is_empty(), "still pending after two");
+        assert_eq!(
+            status.lock().unwrap().correction_state.as_deref(),
+            Some("pending-large-correction")
+        );
+
+        let req3 = engine.on_tick(128.0, &status, &mut |_| {}).unwrap();
+        let _ = result(&mut engine, &status, 128.0, &req3[0], CycleOutcome::Valid(sample(200.0), 128.0));
+        assert_eq!(engine.clock().steps.len(), 1);
+        assert!((engine.clock().steps[0] - 0.2).abs() < 1e-3);
+        let st = status.lock().unwrap();
+        assert_eq!(st.state, "Stepped the clock");
+        assert_eq!(st.correction_state.as_deref(), Some("synchronized"));
+    }
+
+    #[test]
+    fn single_outlier_does_not_step_or_break_calibration() {
+        let cfg = config(vec![candidate("home", "192.0.2.10")]);
+        let (mut engine, first, status) = new_engine(&cfg);
+        let req0 = first[0].clone();
+        let _ = result(&mut engine, &status, 0.0, &req0, CycleOutcome::Valid(sample(0.0), 0.0));
+        let req1 = engine.on_tick(64.0, &status, &mut |_| {}).unwrap();
+        let _ = result(&mut engine, &status, 64.0, &req1[0], CycleOutcome::Valid(sample(3.0), 64.0));
+        let freq = engine.discipline.freq().expect("frequency calibrated");
+
+        let req2 = engine.on_tick(128.0, &status, &mut |_| {}).unwrap();
+        let _ = result(&mut engine, &status, 128.0, &req2[0], CycleOutcome::Valid(sample(500.0), 128.0));
+        assert!(engine.clock().steps.is_empty(), "outlier not stepped");
+        assert_eq!(engine.discipline.freq(), Some(freq));
+        assert_eq!(engine.discipline.rate(), freq, "phase correction dropped");
+        assert_eq!(
+            status.lock().unwrap().correction_state.as_deref(),
+            Some("pending-large-correction")
+        );
+
+        let req3 = engine.on_tick(192.0, &status, &mut |_| {}).unwrap();
+        let _ = result(&mut engine, &status, 192.0, &req3[0], CycleOutcome::Valid(sample(3.0), 192.0));
+        assert!(engine.clock().steps.is_empty());
+        let after = engine.discipline.freq().unwrap();
+        assert!(
+            (after - freq).abs() < 20e-6,
+            "outlier damaged frequency: {freq} -> {after}"
+        );
+        assert_eq!(
+            status.lock().unwrap().correction_state.as_deref(),
+            Some("synchronized")
+        );
+    }
+
+    #[test]
+    fn grossly_wrong_clock_requires_manual_correction() {
+        let cfg = config(vec![candidate("home", "192.0.2.10")]);
+        let (mut engine, first, status) = new_engine(&cfg);
+        let mut logs = Vec::new();
+        let req = first[0].clone();
+        let _ = engine
+            .on_result(
+                0.0,
+                req.request_id,
+                req.generation,
+                req.candidate,
+                CycleOutcome::Valid(sample(7_200_000.0), 0.0),
+                &status,
+                &mut |l| logs.push(l.to_string()),
+            )
+            .unwrap();
+        assert!(engine.clock().steps.is_empty(), "gross clock never stepped");
+        let st = status.lock().unwrap();
+        assert_eq!(st.state, "Manual correction needed");
+        assert_eq!(st.correction_state.as_deref(), Some("manual-needed"));
+        assert!(logs.iter().any(|l| l.contains("manual correction needed")));
+        assert!(logs.iter().any(|l| l.contains("safe automatic step limit")));
+    }
+
+    #[test]
+    fn interruption_clears_pending_large_correction_streak() {
+        let cfg = config(vec![candidate("home", "192.0.2.10")]);
+        let (mut engine, first, status) = new_engine(&cfg);
+        let req = first[0].clone();
+        let _ = result(&mut engine, &status, 0.0, &req, CycleOutcome::Valid(sample(200.0), 0.0));
+        assert!(engine.clock().steps.is_empty());
+
+        let fresh = engine
+            .on_interruption(1.0, &status, &mut |_| {})
+            .unwrap();
+        let _ = result(&mut engine, &status, 1.0, &fresh[0], CycleOutcome::Valid(sample(200.0), 1.0));
+        let req2 = engine.on_tick(65.0, &status, &mut |_| {}).unwrap();
+        let _ = result(&mut engine, &status, 65.0, &req2[0], CycleOutcome::Valid(sample(200.0), 65.0));
+        assert!(
+            engine.clock().steps.is_empty(),
+            "streak restarted after interruption"
+        );
+        let req3 = engine.on_tick(129.0, &status, &mut |_| {}).unwrap();
+        let _ = result(&mut engine, &status, 129.0, &req3[0], CycleOutcome::Valid(sample(200.0), 129.0));
+        assert_eq!(engine.clock().steps.len(), 1);
     }
 
     #[test]
@@ -1974,14 +2110,15 @@ mod tests {
         assert_eq!(status.lock().unwrap().active_id, None);
 
         // Out-of-order duplicate/old request id within the new generation.
-        let applied = result(&mut engine, &status, 2.0, &req2, CycleOutcome::Valid(sample(200.0), 2.0));
+        let applied = result(&mut engine, &status, 2.0, &req2, CycleOutcome::Valid(sample(20.0), 2.0));
         assert!(applied.is_empty());
-        assert_eq!(engine.clock().steps.len(), 1);
-        assert!((engine.clock().steps[0] - 0.2).abs() < 1e-9);
+        assert!(engine.clock().steps.is_empty());
+        let applied_offset = status.lock().unwrap().offset_ms.unwrap();
+        assert!((applied_offset - 20.0).abs() < 0.01);
         let late = result(&mut engine, &status, 3.0, &req2, CycleOutcome::Valid(sample(700.0), 3.0));
         assert!(late.is_empty());
-        assert_eq!(engine.clock().steps.len(), 1, "late reply has no effect");
-        assert!((engine.clock().steps[0] - 0.2).abs() < 1e-9);
+        assert!(engine.clock().steps.is_empty(), "late reply has no effect");
+        assert_eq!(status.lock().unwrap().offset_ms, Some(applied_offset));
     }
 
     #[test]
@@ -2025,15 +2162,16 @@ mod tests {
             &status,
             66.0,
             &changed[0],
-            CycleOutcome::Valid(sample(200.0), 66.0),
+            CycleOutcome::Valid(sample(20.0), 66.0),
         );
         assert!(fresh.is_empty());
-        assert_eq!(engine.clock().steps.len(), 1);
-        assert!((engine.clock().steps[0] - 0.2).abs() < 1e-9);
-        assert_eq!(
-            status.lock().unwrap().active_id.as_deref(),
-            Some("home")
-        );
+        assert!(engine.clock().steps.is_empty());
+        let rate = engine.clock().rates.last().copied().unwrap();
+        assert!((rate - 0.020 / (4.0 * 64.0)).abs() < 1e-7);
+        let st = status.lock().unwrap();
+        assert_eq!(st.active_id.as_deref(), Some("home"));
+        assert!((st.offset_ms.unwrap() - 20.0).abs() < 0.01);
+        assert_eq!(st.correction_state.as_deref(), Some("measuring"));
     }
 
     #[test]
@@ -2116,6 +2254,70 @@ mod tests {
     }
 
     #[test]
+    fn interruption_during_rate_limit_keeps_holdover_until_a_source_is_ready() {
+        let cfg = config(vec![
+            candidate("home", "192.0.2.10"),
+            candidate("travel", "nts.example.org"),
+        ]);
+        let (mut engine, first, status) = new_engine(&cfg);
+        let fallback = result(
+            &mut engine,
+            &status,
+            0.0,
+            &first[0],
+            CycleOutcome::Failed(FailureKind::RateLimited),
+        );
+        let _ = result(
+            &mut engine,
+            &status,
+            1.0,
+            &fallback[0],
+            CycleOutcome::Failed(FailureKind::RateLimited),
+        );
+
+        let fresh = engine.on_interruption(2.0, &status, &mut |_| {}).unwrap();
+        assert!(fresh.is_empty());
+        let st = status.lock().unwrap();
+        assert_eq!(st.active_id, None);
+        assert_eq!(st.selection_state.as_deref(), Some("holdover"));
+        assert_eq!(st.correction_state.as_deref(), Some("holdover"));
+        assert_eq!(st.state, "No replies, holding frequency");
+        assert!(st.next_check_in_s.unwrap() > 0.0);
+    }
+
+    #[test]
+    fn consumed_event_wake_does_not_interrupt_the_fresh_burst() {
+        let (tx, rx) = mpsc::channel();
+        let db = network_watch::doorbell();
+        let control = Control::on_with_doorbell(rx, db.clone());
+        network_watch::signal(&db, &tx, network_watch::RESUME);
+        // The loop saw the flags before receiving the queued wake-up.
+        assert_eq!(control.take_system_event(), Some(network_watch::RESUME));
+        assert!(!control.wait(Duration::ZERO));
+        assert_eq!(control.take_system_event(), None);
+    }
+
+    #[test]
+    fn commands_during_final_query_interrupt_and_keep_the_latest_source() {
+        let (tx, rx) = mpsc::channel();
+        let db = network_watch::doorbell();
+        let control = Control::on_with_doorbell(rx, db.clone());
+        let first = candidate("first", "first.example.org");
+        let last = candidate("last", "last.example.org");
+        network_watch::signal(&db, &tx, network_watch::NETWORK);
+        tx.send(Command::SetSource(first)).unwrap();
+        tx.send(Command::SetSource(last.clone())).unwrap();
+        assert!(control.interrupted());
+        assert_eq!(control.switch.borrow_mut().take(), Some(last));
+        assert_eq!(control.take_system_event(), Some(network_watch::NETWORK));
+        assert!(!control.interrupted());
+
+        tx.send(Command::Stop).unwrap();
+        assert!(control.interrupted());
+        assert!(control.stopped.get());
+    }
+
+    #[test]
     fn doorbell_burst_wakes_once_and_queued_stop_or_switch_is_drained() {
         let (tx, rx) = mpsc::channel();
         let db = network_watch::doorbell();
@@ -2183,6 +2385,12 @@ mod tests {
         assert_eq!(engine.discipline.rate(), freq, "phase correction dropped");
         assert_eq!(engine.clock().rates.last().copied(), Some(freq));
         assert!(engine.clock().steps.is_empty());
+        {
+            let st = status.lock().unwrap();
+            assert_eq!(st.active_id, None);
+            assert_eq!(st.state, "Connecting");
+            assert_eq!(st.correction_state.as_deref(), Some("measuring"));
+        }
 
         // A pre-event measurement never applies, even with a huge offset.
         let stale = result(&mut engine, &status, 131.0, &old[0], CycleOutcome::Valid(sample(900.0), 131.0));

@@ -43,9 +43,10 @@ Usage: nts-client [SERVER] [-n SAMPLES] [-t TIMEOUT_SECS] [--nts [--set] | --nts
   --status read-only report of the running service over the existing local
            pipe: mode (managed/legacy), favorite, active and last successful
            source IDs, selection state (searching/synchronized/fallback/
-           holdover/error), age of the last applied valid measurement, phase
-           offset, RTT, stratum, frequency correction, last switch reason and
-           time to the next check. Never changes the clock, service, registry
+           holdover/error), correction state (synchronized/measuring/
+           pending-large-correction/manual-needed/holdover), age of the last
+           applied valid measurement, phase offset, RTT, stratum, frequency
+           correction, last switch reason and time to the next check. Never changes the clock, service, registry
            or configuration and needs no administrator rights.
            Units/signs: age and next check in seconds; phase offset in ms,
            positive = local clock behind server; RTT in ms; frequency
@@ -56,8 +57,8 @@ Usage: nts-client [SERVER] [-n SAMPLES] [-t TIMEOUT_SECS] [--nts [--set] | --nts
            or reply invalid, 2 usage.
   --set    with --nts: step the system clock to the measured time
            (needs an elevated/administrator terminal)
-  --sync   keep the system clock in sync over NTS until Ctrl+C: steps big
-           offsets, then slews and learns the clock's drift
+  --sync   keep the system clock in sync over NTS until Ctrl+C: steps
+           consistent big offsets, then slews and learns the clock's drift
            (needs an elevated terminal and the Windows Time service stopped)
   -p       with --sync: seconds between polls (default: 64, min: 16)
   --install    register --sync as a Windows service (\"NTS Client\") that
@@ -392,6 +393,7 @@ fn format_status_reply(reply: &Reply) -> String {
     let _ = writeln!(out, "  Active source           : {}", text(&s.active_id));
     let _ = writeln!(out, "  Last successful source  : {}", text(&s.last_success_id));
     let _ = writeln!(out, "  Selection state         : {}", text(&s.selection_state));
+    let _ = writeln!(out, "  Correction state        : {}", text(&s.correction_state));
     let _ = writeln!(out, "  Host                    : {}", text(&Some(s.host.clone())));
     let _ = writeln!(
         out,
@@ -969,6 +971,7 @@ mod tests {
                 active_id: Some("travel-a".into()),
                 last_success_id: Some("travel-a".into()),
                 selection_state: Some("fallback".into()),
+                correction_state: Some("synchronized".into()),
                 switch_reason: Some("timeout-failover".into()),
                 stratum: Some(2),
                 last_valid_age_s: Some(12.5),
@@ -984,6 +987,7 @@ mod tests {
         assert!(out.contains("Active source           : travel-a"), "{out}");
         assert!(out.contains("Last successful source  : travel-a"), "{out}");
         assert!(out.contains("Selection state         : fallback"), "{out}");
+        assert!(out.contains("Correction state        : synchronized"), "{out}");
         assert!(out.contains("Last valid age          : 12.5 s"), "{out}");
         assert!(out.contains("+4.250 ms (positive = local clock behind server)"), "{out}");
         assert!(out.contains("8.500 ms (NTP round-trip delay)"), "{out}");

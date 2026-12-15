@@ -5,6 +5,25 @@ tray's "What's new" link opens.
 
 ## Unreleased
 
+- Bound clock corrections after outages and source changes without changing the
+  existing controller tuning (128 ms step threshold, 500 ppm slew limit,
+  16-point frequency window, `4 * poll` time constant, 64 s poll default).
+  Corrections above 128 ms now require three consecutive, consistent
+  measurements of the same source before one step is applied (authenticated
+  for NTS; explicitly selected legacy plain NTP remains unauthenticated);
+  pending measurements never change the phase, and single outliers,
+  inconsistent values, holdover and suspend/resume/source changes reset the
+  streak. Offsets beyond ±1 hour are never auto-stepped: status reports
+  `Manual correction needed` / `manual-needed` (and the log a manual hint)
+  instead. Status adds an optional `correction_state`
+  (`synchronized`/`measuring`/`pending-large-correction`/`manual-needed`/
+  `holdover`) so pending or manual states are not shown as synced; `--status`
+  prints it and older clients ignore it. Forward/backward steps and their
+  impact on running applications are documented, and frequency estimation
+  remains isolated across suspend and source boundaries with frequency-only
+  holdover and the existing stop rate reset. Trace-based tests compare stable
+  LAN, outlier, outage, source-change, gross-error and holdover scenarios.
+  Manual correction starts a fresh drift window without losing calibration.
 - Reject malformed Next Protocol and End of Message records during NTS key exchange.
 - Add `--check-nts <host>`, a read-only end-to-end NTS check that reports the
   negotiated target, phase offset (positive when the local clock is behind the
@@ -83,7 +102,11 @@ tray's "What's new" link opens.
   frequency, and reconnects once. A measurement interval spanning the
   interruption is never used as drift, only post-event validated samples reach
   the discipline, and an unavailable network keeps the normal selection
-  backoff. Windows notifications are cancelled and synchronized on shutdown.
+  backoff. Late wake-ups no longer truncate the next measurement burst.
+  Queued stops or source changes cancel the last in-flight query's result;
+  the most recently saved source wins. The tray shows reconnection rather
+  than stale sync status. If cancellation of a Windows notification fails on
+  shutdown, its callback context remains valid until process exit.
 
 ## 1.0.3
 
