@@ -23,7 +23,7 @@ By default, Windows syncs its clock with plain NTP, whose replies aren't signed.
 ## Features
 
 - A **background service** that keeps the clock in sync. Switching servers preserves the learned clock drift but starts a fresh set of offset measurements. Managed policies can list ordered NTS sources with automatic failover and holdover.
-- A **tray app** showing the time, sync status (offset, delay, drift) and settings
+- A **tray app** showing the time, managed NTS status (favorite/active source, selection state, last-valid age, offset, RTT, stratum, fallback reason) and settings
 - **Built-in NTS servers** such as Cloudflare, Netnod, PTB, SIDN Labs, NIC.br and System76 are added by default, with plain NTP and custom servers available after a warning is displayed. Custom servers will try NTS first before falling back to NTP.
 - **Time zone picker** with Windows' automatic time zone capability
 - **Start with Windows** and **updates** from GitHub Releases
@@ -136,6 +136,44 @@ Exit codes: `0` report printed (an older service without the new status fields
 is still reported, with unknown fields and a note), `1` service/pipe
 unreachable or reply unreadable, `2` usage error. `--status` cannot be
 combined with other modes or a server argument.
+
+### Tray app status and managed mode
+
+The tray status card is compact and only presents what the service actually
+reported. For a service with the structured status fields it shows the
+configured favorite and active source IDs, the NTS/authentication badge, the
+selection state, the monotonic last-valid age, phase offset, RTT, stratum,
+frequency correction, next check and the sanitized fallback/switch reason.
+Unknown or never-measured values show as `—`, never as `0`.
+
+- Green is used only for `synchronized` with a fresh applied authenticated
+  measurement. TLS, NTS configuration, a keystroke-free key exchange or a
+  configured server never make the card green on their own. A measurement
+  older than three default poll intervals (192 s) is shown as stale with the
+  authentication badge reduced to "last valid … ago".
+- `fallback` uses the warning colour and displays the sanitized reason (for
+  example authentication failure or timeout on the preferred source);
+  `holdover`, `error` and `searching` have distinct colours and labels.
+  Holdover never claims fresh authentication and keeps showing the age of the
+  last valid measurement.
+- **Older service without the new fields:** the tray shows a "Limited status
+  from an older service" note and keeps the previous host/state/offset/delay/
+  drift view plus "Last checked". It does not invent favorite, active, age,
+  stratum or selection values.
+- **Service unreachable or stopped:** the existing connection/SCM states
+  remain separate from old-service and selection states, with the existing
+  start/install actions.
+- **Administrator-managed policy:** when the reply carries `managed: true` or
+  `mode: "managed"`, the server picker is replaced by an explanation of the
+  administrator lock. Manual server selection, the custom-server dialog and
+  custom/NTP probes are disabled in the tray (the service still rejects
+  `SetServer`/`SetCustom` independently). A dialog opened before the lock
+  arrives is closed, and no policy-editing UI is provided. Unmanaged users keep
+  the existing picker, warnings and custom-server probe.
+- Status polling and custom probes stay on background threads; the UI thread
+  performs no network requests or blocking named-pipe calls. Long source IDs,
+  hostnames and reasons are truncated with an ellipsis so they cannot overflow
+  at high DPI or narrow window widths.
 
 ## Administrator-Managed Policy
 

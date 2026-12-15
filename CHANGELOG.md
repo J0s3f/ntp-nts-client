@@ -108,6 +108,24 @@ tray's "What's new" link opens.
   than stale sync status. If cancellation of a Windows notification fails on
   shutdown, its callback context remains valid until process exit.
 
+- The tray app now displays managed NTS status compactly: configured
+  favorite and active source IDs, selection state
+  (searching/synchronized/fallback/holdover/error), NTS/authentication badge,
+  monotonic last-valid age, phase offset, RTT, stratum, drift, next check and
+  the sanitized fallback/switch reason. Green is reserved for a fresh
+  synchronized authenticated measurement; fallback, holdover, error and
+  searching use distinct colours and labels, and stale or unmeasured state no
+  longer claims fresh authentication. Older services without the new fields
+  show a limited-status note and keep the legacy host/state/offset/delay/drift
+  display without inventing values. In administrator-managed mode the tray
+  explains the policy lock and disables manual server selection, custom-server
+  dialogs and custom/NTP probes while unmanaged users keep the existing
+  picker. Long IDs, hostnames and reasons are bounded, and all status/network
+  work stays on background threads.
+- Keep configured server IDs in status after switching legacy sources. The
+  tray warns about plain NTP based on the selected server even before its
+  first reply, and never shows unauthenticated NTP synchronization in green.
+
 ## 1.0.3
 
 - Starting with Windows now opens NTS Client quietly in the tray, as intended,

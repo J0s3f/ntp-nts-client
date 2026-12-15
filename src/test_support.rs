@@ -54,10 +54,9 @@ impl TestCa {
 
     /// Issues a server certificate valid for `sans` (DNS names or IP literals).
     pub fn issue(&self, sans: &[&str], not_before: i32, not_after: i32) -> TestLeaf {
-        let mut params = CertificateParams::new(
-            sans.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-        )
-        .expect("leaf params");
+        let mut params =
+            CertificateParams::new(sans.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                .expect("leaf params");
         params.not_before = date_time_ymd(not_before, 1, 1);
         params.not_after = date_time_ymd(not_after, 1, 1);
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
@@ -130,14 +129,9 @@ pub fn spawn_ke_server(leaf: &TestLeaf) -> (u16, JoinHandle<()>) {
                 nts_ke::AEAD_AES_SIV_CMAC_256.to_be_bytes().to_vec(),
             )
             .encode(&mut response);
-            nts_ke::Record::new(
-                false,
-                record_type::NEW_COOKIE,
-                vec![0x42; 32],
-            )
-            .encode(&mut response);
-            nts_ke::Record::new(true, record_type::END_OF_MESSAGE, vec![])
+            nts_ke::Record::new(false, record_type::NEW_COOKIE, vec![0x42; 32])
                 .encode(&mut response);
+            nts_ke::Record::new(true, record_type::END_OF_MESSAGE, vec![]).encode(&mut response);
             tls.write_all(&response)?;
             tls.flush()?;
             tls.conn.send_close_notify();

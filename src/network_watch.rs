@@ -8,14 +8,14 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::{HANDLE, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    CancelMibChangeNotify2, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
-    MIB_UNICASTIPADDRESS_ROW, NotifyIpInterfaceChange, NotifyUnicastIpAddressChange,
+    CancelMibChangeNotify2, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
+    NotifyIpInterfaceChange, NotifyUnicastIpAddressChange,
 };
 use windows_sys::Win32::Networking::WinSock::AF_UNSPEC;
 
@@ -101,9 +101,7 @@ impl NetworkWatcher {
         if rc == NO_ERROR && !unicast.is_null() {
             handles.push(unicast);
         } else {
-            errors.push(format!(
-                "NotifyUnicastIpAddressChange failed (error {rc})"
-            ));
+            errors.push(format!("NotifyUnicastIpAddressChange failed (error {rc})"));
         }
 
         (Self { handles, ctx }, errors)
@@ -236,7 +234,10 @@ mod tests {
     fn watcher_registers_and_cancels_safely() {
         let (tx, _rx) = mpsc::channel();
         let (watcher, errors) = NetworkWatcher::register(doorbell(), tx);
-        assert!(errors.is_empty(), "notification registration failed: {errors:?}");
+        assert!(
+            errors.is_empty(),
+            "notification registration failed: {errors:?}"
+        );
         assert_eq!(watcher.registered(), 2);
         drop(watcher);
         // Dropping cancelled both registrations without invoking a callback.

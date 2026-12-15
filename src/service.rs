@@ -1160,7 +1160,7 @@ fn switch(
 ) -> Result<(), String> {
     let mut config = config.lock().map_err(|_| "config lock poisoned")?;
     let new = make(&config);
-    if new.source() == config.source() {
+    if new == *config {
         return Ok(());
     }
     new.save()?;

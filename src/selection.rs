@@ -205,9 +205,14 @@ pub enum Action {
         id: String,
     },
     /// No fresh measurement; pass monotonic time to `Discipline::holdover`.
-    Holdover { at: f64 },
+    Holdover {
+        at: f64,
+    },
     /// A result/request was rejected without effect.
-    Discard { request_id: u64, reason: DiscardReason },
+    Discard {
+        request_id: u64,
+        reason: DiscardReason,
+    },
     Stop,
 }
 
@@ -221,7 +226,9 @@ pub enum Event {
         candidate_id: String,
         outcome: MeasurementOutcome,
     },
-    Tick { now: f64 },
+    Tick {
+        now: f64,
+    },
     Reconfigure {
         now: f64,
         generation: u64,
@@ -231,7 +238,9 @@ pub enum Event {
         now: f64,
         generation: u64,
     },
-    Stop { now: f64 },
+    Stop {
+        now: f64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -501,13 +510,7 @@ impl Selection {
                 outcome,
             } => {
                 self.advance(now);
-                self.on_result(
-                    request_id,
-                    generation,
-                    candidate,
-                    &candidate_id,
-                    outcome,
-                )
+                self.on_result(request_id, generation, candidate, &candidate_id, outcome)
             }
         }
     }
@@ -807,11 +810,8 @@ impl Selection {
         let exp = self.holdover_exp.saturating_sub(1);
         let delay = self.jittered_backoff(poll, exp);
         let mut next = now + delay;
-        let all_rate_limited = !self.candidates.is_empty()
-            && self
-                .candidates
-                .iter()
-                .all(|c| c.rate_limit_until > now);
+        let all_rate_limited =
+            !self.candidates.is_empty() && self.candidates.iter().all(|c| c.rate_limit_until > now);
         if all_rate_limited {
             let earliest_ready = self
                 .candidates
@@ -840,8 +840,8 @@ impl Selection {
         if reason.is_some() {
             self.switch_reason = reason;
         }
-        if let Some(idx) = (0..self.candidates.len())
-            .find(|&i| self.candidates[i].rate_limit_until <= now)
+        if let Some(idx) =
+            (0..self.candidates.len()).find(|&i| self.candidates[i].rate_limit_until <= now)
         {
             self.current = Some(idx);
             self.state = State::Searching;
@@ -962,10 +962,7 @@ impl Selection {
             let mut best: Option<f64> = None;
             for i in 0..active_idx {
                 if let Some(t) = self.candidates[i].next_probe_at {
-                    earliest(
-                        &mut best,
-                        t.max(self.candidates[i].rate_limit_until),
-                    );
+                    earliest(&mut best, t.max(self.candidates[i].rate_limit_until));
                 }
             }
             best
@@ -1022,10 +1019,7 @@ impl Selection {
         {
             for i in 0..active_idx {
                 if let Some(t) = self.candidates[i].next_probe_at {
-                    earliest(
-                        &mut deadline,
-                        t.max(self.candidates[i].rate_limit_until),
-                    );
+                    earliest(&mut deadline, t.max(self.candidates[i].rate_limit_until));
                 }
             }
         }
@@ -1172,7 +1166,10 @@ mod tests {
         assert_eq!(snap.state, State::Holdover);
         assert_eq!(snap.active, None);
         let retry_at = snap.next_check.unwrap();
-        assert!((retry_at - 10.0 - TIMEOUT_RETRY_BASE_SECS).abs() <= 0.2 * TIMEOUT_RETRY_BASE_SECS + 1e-9);
+        assert!(
+            (retry_at - 10.0 - TIMEOUT_RETRY_BASE_SECS).abs()
+                <= 0.2 * TIMEOUT_RETRY_BASE_SECS + 1e-9
+        );
         assert!(retry_at < 10.0 + 64.0, "no extra full poll before retry");
 
         assert!(tick(&mut sel, retry_at - 0.01).is_empty());
@@ -1424,12 +1421,7 @@ mod tests {
         let switched = failed(&mut sel, &req0, 0.0, FailureKind::Authentication);
         let req1 = only_active(&switched);
         // Late reply for the old favorite arrives after the switch.
-        let late = result(
-            &mut sel,
-            &req0,
-            0.1,
-            MeasurementOutcome::Valid,
-        );
+        let late = result(&mut sel, &req0, 0.1, MeasurementOutcome::Valid);
         assert!(late.iter().any(|a| matches!(
             a,
             Action::Discard {
@@ -1550,7 +1542,10 @@ mod tests {
         assert_eq!(req1.generation, 2);
         assert_eq!(req1.id, "travel-b");
         assert_eq!(sel.snapshot().favorite_id.as_deref(), Some("travel-b"));
-        assert_eq!(sel.snapshot().switch_reason, Some(SwitchReason::Reconfigured));
+        assert_eq!(
+            sel.snapshot().switch_reason,
+            Some(SwitchReason::Reconfigured)
+        );
 
         let stale = result(&mut sel, &req0, 6.0, MeasurementOutcome::Valid);
         assert!(stale.iter().any(|a| matches!(
@@ -1577,7 +1572,10 @@ mod tests {
         });
         let req3 = only_active(&net);
         assert_eq!(req3.generation, 3);
-        assert_eq!(sel.snapshot().switch_reason, Some(SwitchReason::NetworkChanged));
+        assert_eq!(
+            sel.snapshot().switch_reason,
+            Some(SwitchReason::NetworkChanged)
+        );
         assert_eq!(sel.snapshot().favorite_id.as_deref(), Some("travel-b"));
         let stale_net = result(&mut sel, &req2, 72.0, MeasurementOutcome::Valid);
         assert!(stale_net.iter().any(|a| matches!(
@@ -1625,7 +1623,10 @@ mod tests {
         assert!(applies(&limited).is_empty());
         let next = only_active(&limited);
         assert_eq!(next.candidate, 1);
-        assert_eq!(sel.snapshot().switch_reason, Some(SwitchReason::FailoverRateLimited));
+        assert_eq!(
+            sel.snapshot().switch_reason,
+            Some(SwitchReason::FailoverRateLimited)
+        );
         let cooldown = sel.candidates[0].rate_limit_until;
         assert!(cooldown >= 128.0 && cooldown <= 1.2 * 128.0 + 1e-9);
 
@@ -1635,9 +1636,11 @@ mod tests {
         assert!(measures(&fallback).is_empty());
         assert_eq!(sel.snapshot().next_probe, Some(cooldown));
         let before = tick(&mut sel, cooldown - 0.1);
-        assert!(!measures(&before)
-            .iter()
-            .any(|m| m.purpose == Purpose::Probe));
+        assert!(
+            !measures(&before)
+                .iter()
+                .any(|m| m.purpose == Purpose::Probe)
+        );
         let probe = only_probe(&tick(&mut sel, cooldown));
         assert_eq!(probe.candidate, 0);
         assert_eq!(probe.purpose, Purpose::Probe);
@@ -1795,6 +1798,12 @@ mod tests {
         });
         assert!(out.is_empty());
         assert_eq!(sel.snapshot().state, State::Error);
-        assert!(sel.snapshot().error.as_deref().unwrap().contains("duplicate"));
+        assert!(
+            sel.snapshot()
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("duplicate")
+        );
     }
 }
