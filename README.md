@@ -49,6 +49,7 @@ Uninstall from **Settings → Apps**.
 `nts-client.exe` can also check servers directly:
 
 ```powershell
+nts-client --status                       # read-only service/source status
 nts-client --check-nts time.cloudflare.com # read-only end-to-end NTS check
 nts-client --check-policy home            # check the managed policy source
 nts-client time.cloudflare.com --nts      # measure the offset over NTS
@@ -94,6 +95,43 @@ the service uses it. If `policy.json` is absent, invalid, or has no such ID,
 the command prints the configuration error and exits with code 9 without any
 network check, clock change, fallback to plain NTP, or service/config change.
 `--check-nts` keeps using Windows system trust only.
+
+### Service and source status
+
+`--status` is read-only: it asks the running service for its current state
+over the existing local named pipe and never changes the clock, service,
+registry or configuration. It works without administrator rights and adds no
+pipe rights. It prints:
+
+- **Mode**: `managed` (policy.json controls the source) or `legacy`
+  (`config.json`), consistent with the reply's `managed` flag.
+- **Favorite**, **active** and **last successful** source IDs. `active` is
+  the source whose authenticated measurement was actually applied to the
+  clock, never the last probe, NTS-KE, TLS or configuration attempt.
+- **Selection state**: `searching`, `synchronized`, `fallback`, `holdover` or
+  `error`.
+- **Last valid age** in seconds (monotonic, not derived from the wall clock,
+  so it keeps growing during an outage; absent before the first authenticated
+  measurement).
+- **Phase offset** in milliseconds, positive when the local clock is behind
+  the server; **RTT** in milliseconds (NTP round-trip delay).
+- **Stratum** of the last applied sample.
+- **Frequency correction** in ppm, positive when the correction speeds the
+  local clock up.
+- **Last switch reason** (for example `timeout-failover`,
+  `authentication-failover`, `higher-priority-recovered`,
+  `all-sources-unavailable`) and **next check in** seconds from the monotonic
+  deadline.
+
+Never-measured or unknown values print as `unknown`, never as a fabricated
+zero. Unknown/never-measured fields are also absent (`None`) in the pipe JSON,
+so older replies load cleanly and older trays ignore the new fields. Reasons
+shown in status are sanitized and length-bounded.
+
+Exit codes: `0` report printed (an older service without the new status fields
+is still reported, with unknown fields and a note), `1` service/pipe
+unreachable or reply unreadable, `2` usage error. `--status` cannot be
+combined with other modes or a server argument.
 
 ## Administrator-Managed Policy
 

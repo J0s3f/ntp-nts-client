@@ -49,6 +49,23 @@ tray's "What's new" link opens.
   two separate valid background probe cycles. Probe samples are evidence only
   and are never applied as clock corrections, no quorum or cross-source
   averaging is used, and the favorite is never overwritten by a fallback.
+- Status replies now report authenticated source selection and holdover
+  without breaking older clients: optional `mode` (managed/legacy),
+  `favorite_id`, `active_id`, `last_success_id`, `selection_state`
+  (searching/synchronized/fallback/holdover/error), monotonic
+  `last_valid_age_s` and `next_check_in_s`, `stratum`, the existing phase
+  offset (`offset_ms`, positive = local clock behind server), RTT (`delay_ms`)
+  and frequency correction (`freq_ppm`, positive = correction speeds the local
+  clock up), plus a sanitized, bounded `switch_reason`. Unknown or
+  never-measured values stay absent/`None`; age comes from a non-serialized
+  monotonic timestamp so it keeps growing after an outage and is never derived
+  from a corrected wall clock. Only an applied active measurement updates
+  host/offset/stratum/age; probe successes and configuration attempts do not.
+  New read-only `--status` prints these fields over the existing pipe without
+  administrator rights or new pipe rights, prints unknown values as `unknown`
+  instead of 0, reads old replies, and exits with a clear error when the
+  service/pipe is unreachable. Existing status fields and tray-compatible
+  state strings are unchanged.
 - Retries and background probes use capped exponential backoff with jitter
   (base 64 s poll, cap 1024 s) and honour server RATE/Kiss-o'-Death cooldowns
   without a blanket poll-rate increase. When all sources are unavailable the

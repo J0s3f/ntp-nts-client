@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use nts_client::check::{check_nts, CheckPhase, CheckReport};
 use nts_client::client::{fmt_host_port, query_with, resolve, Plain, Protection, Sample};
+use nts_client::ipc::{self, Reply, Request};
 use nts_client::nts_ke::TrustContext;
 use nts_client::packet::LeapIndicator;
 use nts_client::servers::Protocol;
@@ -13,6 +14,7 @@ const USAGE: &str = "\
 Usage: nts-client [SERVER] [-n SAMPLES] [-t TIMEOUT_SECS] [--nts [--set] | --nts-ke | --sync [-p POLL_SECS]]
        nts-client --check-nts HOST [-t TIMEOUT_SECS]
        nts-client --check-policy ID [-t TIMEOUT_SECS]
+       nts-client --status
        nts-client [--install] [--start] | --stop | --uninstall | --auto-timezone on|off
 
   SERVER   host, host:port, ip or [ipv6]:port (default: time.cloudflare.com)
@@ -38,6 +40,20 @@ Usage: nts-client [SERVER] [-n SAMPLES] [-t TIMEOUT_SECS] [--nts [--set] | --nts
            plain NTP.
            Exit codes: 0 ok, 2 usage, 3-8 as for --check-nts,
            9 policy/CA configuration error (absent, invalid or unknown ID).
+  --status read-only report of the running service over the existing local
+           pipe: mode (managed/legacy), favorite, active and last successful
+           source IDs, selection state (searching/synchronized/fallback/
+           holdover/error), age of the last applied valid measurement, phase
+           offset, RTT, stratum, frequency correction, last switch reason and
+           time to the next check. Never changes the clock, service, registry
+           or configuration and needs no administrator rights.
+           Units/signs: age and next check in seconds; phase offset in ms,
+           positive = local clock behind server; RTT in ms; frequency
+           correction in ppm, positive = correction speeds the local clock up.
+           Never-measured or unknown values print as \"unknown\", never 0.
+           Exit codes: 0 report printed (an older service without these fields
+           is reported clearly with unknown fields), 1 service/pipe unreachable
+           or reply invalid, 2 usage.
   --set    with --nts: step the system clock to the measured time
            (needs an elevated/administrator terminal)
   --sync   keep the system clock in sync over NTS until Ctrl+C: steps big
@@ -73,6 +89,7 @@ struct Args {
     nts_ke: bool,
     check_nts: Option<String>,
     check_policy: Option<String>,
+    status: bool,
     set: bool,
     sync: bool,
     poll: Duration,
@@ -101,6 +118,7 @@ where
         nts_ke: false,
         check_nts: None,
         check_policy: None,
+        status: false,
         set: false,
         sync: false,
         poll: Duration::from_secs(64),
@@ -119,6 +137,7 @@ where
             "-h" | "--help" => return Err(String::new()),
             "--nts" => args.nts = true,
             "--nts-ke" => args.nts_ke = true,
+            "--status" => args.status = true,
             "--check-nts" => {
                 let host = it.next().ok_or("--check-nts needs a host")?;
                 if host.is_empty() || host.starts_with('-') {
@@ -184,12 +203,30 @@ where
     if server_set && (args.check_nts.is_some() || args.check_policy.is_some()) {
         return Err("a read-only check accepts only one target".into());
     }
+    if args.status
+        && (args.nts
+            || args.nts_ke
+            || args.check_nts.is_some()
+            || args.check_policy.is_some()
+            || args.set
+            || args.sync
+            || args.install
+            || args.start
+            || args.stop
+            || args.uninstall
+            || args.service
+            || args.auto_timezone.is_some()
+            || server_set)
+    {
+        return Err("--status cannot be combined with other modes or a server".into());
+    }
     if args.check_nts.is_some() && args.check_policy.is_some() {
         return Err("--check-nts and --check-policy cannot be combined".into());
     }
     if (args.check_nts.is_some() || args.check_policy.is_some())
         && (args.nts
             || args.nts_ke
+            || args.status
             || args.set
             || args.sync
             || args.install
@@ -227,6 +264,9 @@ fn main() -> ExitCode {
         }
         ExitCode::FAILURE
     };
+    if args.status {
+        return run_status();
+    }
     if args.check_nts.is_some() {
         return run_check_nts(&args);
     }
@@ -306,6 +346,145 @@ fn main() -> ExitCode {
     print_summary(&best);
     println!("  Authentication    : none (plain NTP)");
     ExitCode::SUCCESS
+}
+
+/// Read-only status report for `--status`: queries the existing pipe only.
+fn run_status() -> ExitCode {
+    let reply = match ipc::request(ipc::PIPE_NAME, &Request::Status) {
+        Ok(reply) => reply,
+        Err(e) => {
+            eprintln!(
+                "error: could not query the NTS Client service status over the local pipe: {}",
+                sync::sanitize_reason(&e.to_string())
+            );
+            return ExitCode::from(1);
+        }
+    };
+    print!("{}", format_status_reply(&reply));
+    ExitCode::SUCCESS
+}
+
+/// Formats a status reply. Missing/newer fields are printed as `unknown`,
+/// never as a fabricated zero.
+fn format_status_reply(reply: &Reply) -> String {
+    use std::fmt::Write as _;
+
+    let s = &reply.status;
+    let unknown = "unknown";
+    let mut out = String::new();
+    let mode = match s.mode.as_deref() {
+        Some(m) => sync::sanitize_reason(m),
+        // Older services still carry the managed flag from policy D.
+        None => if reply.managed { "managed" } else { "legacy" }.to_string(),
+    };
+    let text = |v: &Option<String>| match v.as_deref() {
+        Some(v) if !v.trim().is_empty() => clean_status_text(v, 260),
+        _ => unknown.to_string(),
+    };
+    let reason = |v: &Option<String>| match v.as_deref() {
+        Some(v) if !v.trim().is_empty() => sync::sanitize_reason(v),
+        _ => unknown.to_string(),
+    };
+    let _ = writeln!(out, "NTS Client service status");
+    let _ = writeln!(out, "  Mode                    : {mode}");
+    let _ = writeln!(out, "  Server ID               : {}", text(&Some(reply.server_id.clone())));
+    let _ = writeln!(out, "  Favorite source         : {}", text(&s.favorite_id));
+    let _ = writeln!(out, "  Active source           : {}", text(&s.active_id));
+    let _ = writeln!(out, "  Last successful source  : {}", text(&s.last_success_id));
+    let _ = writeln!(out, "  Selection state         : {}", text(&s.selection_state));
+    let _ = writeln!(out, "  Host                    : {}", text(&Some(s.host.clone())));
+    let _ = writeln!(
+        out,
+        "  Protocol                : {}",
+        match s.protocol {
+            Some(p) => p.label().to_string(),
+            None => unknown.to_string(),
+        }
+    );
+    let _ = writeln!(
+        out,
+        "  Last valid age          : {}",
+        match s.last_valid_age_s {
+            Some(age) => format!("{:.1} s", age.max(0.0)),
+            None => unknown.to_string(),
+        }
+    );
+    let _ = writeln!(
+        out,
+        "  Phase offset            : {}",
+        match s.offset_ms {
+            Some(v) => format!("{v:+.3} ms (positive = local clock behind server)"),
+            None => unknown.to_string(),
+        }
+    );
+    let _ = writeln!(
+        out,
+        "  RTT                     : {}",
+        match s.delay_ms {
+            Some(v) => format!("{v:.3} ms (NTP round-trip delay)"),
+            None => unknown.to_string(),
+        }
+    );
+    let _ = writeln!(
+        out,
+        "  Stratum                 : {}",
+        match s.stratum {
+            Some(v) => v.to_string(),
+            None => unknown.to_string(),
+        }
+    );
+    let _ = writeln!(
+        out,
+        "  Frequency correction    : {}",
+        match s.freq_ppm {
+            Some(v) => format!("{v:+.3} ppm (positive = correction speeds local clock up)"),
+            None => unknown.to_string(),
+        }
+    );
+    let _ = writeln!(out, "  Last switch reason      : {}", reason(&s.switch_reason));
+    let _ = writeln!(
+        out,
+        "  Next check in           : {}",
+        match s.next_check_in_s {
+            Some(v) => format!("{:.1} s", v.max(0.0)),
+            None => unknown.to_string(),
+        }
+    );
+    let _ = writeln!(out, "  Legacy sync state       : {}", text(&Some(s.state.clone())));
+    if s.mode.is_none() && s.selection_state.is_none() {
+        let _ = writeln!(
+            out,
+            "  Note: the running service is an older version without authenticated \
+             source-selection fields; selection/age/stratum values are reported as unknown."
+        );
+    }
+    out
+}
+
+/// Cleans a non-reason status field (ID, host, state) for one-line output.
+fn clean_status_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    if out.chars().count() > max_chars {
+        let mut cut: String = out.chars().take(max_chars.saturating_sub(3)).collect();
+        cut.push_str("...");
+        cut
+    } else {
+        out
+    }
 }
 
 /// Read-only end-to-end NTS check used by `--check-nts` (system trust only).
@@ -717,6 +896,116 @@ mod tests {
         for timeout in ["inf", "1e100", "1e-20", "NaN", "0"] {
             assert!(parse(&["--check-nts", "example.org", "-t", timeout]).is_err());
         }
+    }
+
+    #[test]
+    fn usage_documents_status_command_and_semantics() {
+        assert!(USAGE.contains("--status"));
+        assert!(USAGE.contains("unknown"));
+        assert!(USAGE.contains("positive = local clock behind server"));
+        assert!(USAGE.contains("1 service/pipe unreachable"));
+    }
+
+    #[test]
+    fn status_parses_alone_and_rejects_other_modes() {
+        let a = parse(&["--status"]).unwrap();
+        assert!(a.status && !a.nts && !a.sync && a.check_nts.is_none());
+        for args in [
+            &["--status", "--nts"][..],
+            &["--status", "--sync"][..],
+            &["--status", "--check-nts", "example.org"][..],
+            &["--status", "example.org"][..],
+            &["--check-nts", "example.org", "--status"][..],
+        ] {
+            let e = parse(args).unwrap_err();
+            assert!(e.contains("cannot be combined") || e.contains("status"), "{args:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn status_format_old_reply_prints_unknown_never_zero() {
+        let old_json = r#"{"error":null,"server_id":"cloudflare","custom":null,"status":{
+            "host":"time.cloudflare.com","protocol":"nts","state":"Synced",
+            "last_sync":1700000000.0,"offset_ms":null,"delay_ms":null,
+            "freq_ppm":null,"rate_ppm":null}}"#;
+        let reply: Reply = serde_json::from_str(old_json).unwrap();
+        let out = format_status_reply(&reply);
+        assert!(out.contains("Mode                    : legacy"), "{out}");
+        assert!(out.contains("Favorite source         : unknown"), "{out}");
+        assert!(out.contains("Active source           : unknown"), "{out}");
+        assert!(out.contains("Last successful source  : unknown"), "{out}");
+        assert!(out.contains("Selection state         : unknown"), "{out}");
+        assert!(out.contains("Last valid age          : unknown"), "{out}");
+        assert!(out.contains("Phase offset            : unknown"), "{out}");
+        assert!(out.contains("RTT                     : unknown"), "{out}");
+        assert!(out.contains("Stratum                 : unknown"), "{out}");
+        assert!(out.contains("Frequency correction    : unknown"), "{out}");
+        assert!(out.contains("Last switch reason      : unknown"), "{out}");
+        assert!(out.contains("Next check in           : unknown"), "{out}");
+        assert!(out.contains("older version"), "{out}");
+        // No fabricated zero values for absent measurements.
+        assert!(!out.contains("+0.000 ms"), "{out}");
+        assert!(!out.contains("0.0 s"), "{out}");
+        assert!(!out.contains("Stratum                 : 0"), "{out}");
+    }
+
+    #[test]
+    fn status_format_new_reply_shows_all_fields_with_units_and_signs() {
+        let reply = Reply {
+            error: None,
+            server_id: "home".into(),
+            custom: None,
+            status: sync::Status {
+                host: "nts-a.example.org".into(),
+                protocol: Some(Protocol::Nts),
+                state: "Synced".into(),
+                last_sync: Some(1_700_000_000.0),
+                offset_ms: Some(4.25),
+                delay_ms: Some(8.5),
+                freq_ppm: Some(-1.5),
+                rate_ppm: Some(-1.0),
+                mode: Some("managed".into()),
+                favorite_id: Some("home".into()),
+                active_id: Some("travel-a".into()),
+                last_success_id: Some("travel-a".into()),
+                selection_state: Some("fallback".into()),
+                switch_reason: Some("timeout-failover".into()),
+                stratum: Some(2),
+                last_valid_age_s: Some(12.5),
+                next_check_in_s: Some(42.0),
+                last_valid_at: None,
+                next_check_at: None,
+            },
+            managed: true,
+        };
+        let out = format_status_reply(&reply);
+        assert!(out.contains("Mode                    : managed"), "{out}");
+        assert!(out.contains("Favorite source         : home"), "{out}");
+        assert!(out.contains("Active source           : travel-a"), "{out}");
+        assert!(out.contains("Last successful source  : travel-a"), "{out}");
+        assert!(out.contains("Selection state         : fallback"), "{out}");
+        assert!(out.contains("Last valid age          : 12.5 s"), "{out}");
+        assert!(out.contains("+4.250 ms (positive = local clock behind server)"), "{out}");
+        assert!(out.contains("8.500 ms (NTP round-trip delay)"), "{out}");
+        assert!(out.contains("Stratum                 : 2"), "{out}");
+        assert!(out.contains("-1.500 ppm"), "{out}");
+        assert!(out.contains("Last switch reason      : timeout-failover"), "{out}");
+        assert!(out.contains("Next check in           : 42.0 s"), "{out}");
+        assert!(!out.contains("older version"), "{out}");
+    }
+
+    #[test]
+    fn status_reason_sanitizer_hides_paths_and_secrets_and_bounds_length() {
+        let raw = format!(
+            "open \\\\server\\share\\key.pem token=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\n{}",
+            "x".repeat(1000)
+        );
+        let clean = sync::sanitize_reason(&raw);
+        assert!(clean.chars().count() <= sync::MAX_REASON_CHARS);
+        assert!(!clean.contains("key.pem"), "{clean}");
+        assert!(!clean.contains("ABCDEFGHIJKLMNOP"), "{clean}");
+        assert!(!clean.contains('\n'), "{clean}");
+        assert!(!clean.contains("\\\\"), "{clean}");
     }
 
     #[test]

@@ -53,21 +53,91 @@ pub struct SyncConfig {
     pub poll: Duration,
 }
 
+/// Longest reason/text exposed through status, in characters after sanitizing.
+pub const MAX_REASON_CHARS: usize = 200;
+
+/// Makes a switch/error reason safe and bounded for status output.
+///
+/// Control characters and line breaks are collapsed to single spaces,
+/// path-like tokens and long secret-like tokens are redacted, and the result
+/// is capped at [`MAX_REASON_CHARS`] characters. Keys, cookies, raw packets
+/// and private paths must never reach this function in the first place; this
+/// is the last line of defence before a reason is shown to a user.
+pub fn sanitize_reason(raw: &str) -> String {
+    let mut cleaned = String::new();
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !cleaned.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            cleaned.push(' ');
+            pending_space = false;
+        }
+        cleaned.push(ch);
+    }
+    let mut out = String::new();
+    for token in cleaned.split(' ') {
+        if token.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if token.contains('\\') || token.starts_with('/') {
+            out.push_str("<path>");
+        } else if looks_like_secret(token) {
+            out.push_str("<redacted>");
+        } else {
+            out.push_str(token);
+        }
+    }
+    if out.chars().count() > MAX_REASON_CHARS {
+        let mut cut: String = out.chars().take(MAX_REASON_CHARS.saturating_sub(3)).collect();
+        cut.push_str("...");
+        cut
+    } else {
+        out
+    }
+}
+
+fn looks_like_secret(token: &str) -> bool {
+    token.len() >= 32
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+}
+
 /// What the loop is doing, for the tray app
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     pub host: String,
     pub protocol: Option<Protocol>,
     pub state: String,
+    /// Wall-clock Unix time in seconds of the last applied valid sample.
+    /// Kept for the old tray age label only; authoritative age is
+    /// [`Status::last_valid_age_s`] derived from a monotonic instant.
     pub last_sync: Option<f64>,
+    /// Phase offset of the last applied valid measurement in milliseconds;
+    /// positive means the local clock is behind the server.
     pub offset_ms: Option<f64>,
+    /// NTP round-trip delay of the last applied valid measurement in ms.
     pub delay_ms: Option<f64>,
+    /// Learned frequency correction in ppm; positive speeds the local clock up.
     pub freq_ppm: Option<f64>,
+    /// Currently applied rate correction in ppm; positive speeds the local
+    /// clock up. Absent until the first valid sample.
     pub rate_ppm: Option<f64>,
+    /// Effective service mode: `managed` or `legacy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     /// Configured favorite source id (policy order / legacy selection)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub favorite_id: Option<String>,
-    /// Source id of the currently applied active measurement, if any
+    /// Source id whose valid measurement is currently applied
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_id: Option<String>,
     /// Most recent successfully applied source id (kept across holdover)
@@ -76,9 +146,49 @@ pub struct Status {
     /// searching / synchronized / fallback / holdover / error
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_state: Option<String>,
-    /// Reason for the last selection switch
+    /// Reason for the last selection switch (sanitized, bounded)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switch_reason: Option<String>,
+    /// NTP stratum of the last applied valid sample.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stratum: Option<u8>,
+    /// Monotonic age of the last applied valid measurement in seconds; absent
+    /// when no authenticated measurement was applied since startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_valid_age_s: Option<f64>,
+    /// Seconds until the next scheduled active measurement/retry, computed
+    /// from the monotonic deadline; absent when none is scheduled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_check_in_s: Option<f64>,
+    /// Monotonic instant of the last applied valid measurement (not sent).
+    #[serde(skip)]
+    pub last_valid_at: Option<Instant>,
+    /// Monotonic instant of the next scheduled active check (not sent).
+    #[serde(skip)]
+    pub next_check_at: Option<Instant>,
+}
+
+impl Status {
+    /// Recomputes the serialized monotonic time fields from `now`.
+    pub fn refresh_times_at(&mut self, now: Instant) {
+        self.last_valid_age_s = self
+            .last_valid_at
+            .map(|at| now.saturating_duration_since(at).as_secs_f64());
+        self.next_check_in_s = self
+            .next_check_at
+            .map(|at| at.saturating_duration_since(now).as_secs_f64());
+    }
+
+    /// Returns a copy whose monotonic time fields are fresh at `now` and whose
+    /// switch reason is sanitized.
+    pub fn refreshed_at(&self, now: Instant) -> Self {
+        let mut status = self.clone();
+        status.refresh_times_at(now);
+        if let Some(reason) = &status.switch_reason {
+            status.switch_reason = Some(sanitize_reason(reason));
+        }
+        status
+    }
 }
 
 pub enum Command {
@@ -268,7 +378,7 @@ pub fn run(
             }
         }
         if control.stopped.get() {
-            engine.on_stop(start.elapsed().as_secs_f64(), status);
+            engine.on_stop(start.elapsed().as_secs_f64(), status, log);
             break;
         }
 
@@ -741,6 +851,7 @@ pub(crate) struct Engine<C: ClockSink> {
     clock: C,
     discipline_source: Option<Source>,
     announced: Option<Source>,
+    last_logged_selection: Option<(selection::State, Option<selection::SwitchReason>)>,
 }
 
 impl<C: ClockSink> Engine<C> {
@@ -770,9 +881,10 @@ impl<C: ClockSink> Engine<C> {
             clock,
             discipline_source: None,
             announced: None,
+            last_logged_selection: None,
         };
         let measures = engine.dispatch(actions, None, status, log)?;
-        engine.update_runtime_status(status);
+        engine.update_runtime_status(now, status, log);
         Ok((engine, measures))
     }
 
@@ -829,7 +941,7 @@ impl<C: ClockSink> Engine<C> {
         });
         // A probe or stale result has no Apply action, so its sample is dropped.
         let result = self.dispatch(actions, sample, status, log);
-        self.update_runtime_status(status);
+        self.update_runtime_status(now, status, log);
         result
     }
 
@@ -841,13 +953,13 @@ impl<C: ClockSink> Engine<C> {
     ) -> Result<Vec<selection::MeasureRequest>, String> {
         let actions = self.selection.handle(Event::Tick { now });
         let result = self.dispatch(actions, None, status, log);
-        self.update_runtime_status(status);
+        self.update_runtime_status(now, status, log);
         result
     }
 
-    pub(crate) fn on_stop(&mut self, now: f64, status: &Mutex<Status>) {
+    pub(crate) fn on_stop(&mut self, now: f64, status: &Mutex<Status>, log: Log) {
         self.selection.handle(Event::Stop { now });
-        self.update_runtime_status(status);
+        self.update_runtime_status(now, status, log);
     }
 
     pub(crate) fn on_reconfigure(
@@ -872,7 +984,7 @@ impl<C: ClockSink> Engine<C> {
             return Err(e);
         }
         let result = self.dispatch(actions, None, status, log);
-        self.update_runtime_status(status);
+        self.update_runtime_status(now, status, log);
         result
     }
 
@@ -889,7 +1001,7 @@ impl<C: ClockSink> Engine<C> {
             generation: self.generation,
         });
         let result = self.dispatch(actions, None, status, log);
-        self.update_runtime_status(status);
+        self.update_runtime_status(now, status, log);
         result
     }
 
@@ -1044,6 +1156,8 @@ impl<C: ClockSink> Engine<C> {
             st.delay_ms = Some(sample.delay.as_millis_f64());
             st.freq_ppm = self.discipline.freq().map(|f| f * 1e6);
             st.rate_ppm = Some(self.discipline.rate() * 1e6);
+            st.stratum = Some(sample.response.stratum);
+            st.last_valid_at = Some(Instant::now());
             if let Some(c) = self.candidates.get(candidate) {
                 st.host = c.source.host.clone();
                 st.protocol = Some(c.source.protocol);
@@ -1052,14 +1166,36 @@ impl<C: ClockSink> Engine<C> {
         Ok(())
     }
 
-    fn update_runtime_status(&self, status: &Mutex<Status>) {
+    fn update_runtime_status(&mut self, now: f64, status: &Mutex<Status>, log: Log) {
         let snap = self.selection.snapshot();
+        let wall_now = Instant::now();
         if let Ok(mut st) = status.lock() {
-            st.favorite_id = snap.favorite_id;
-            st.active_id = snap.active_id;
-            st.last_success_id = snap.last_success_id;
+            st.favorite_id = snap.favorite_id.clone();
+            st.active_id = snap.active_id.clone();
+            st.last_success_id = snap.last_success_id.clone();
             st.selection_state = Some(snap.state.as_str().to_string());
-            st.switch_reason = snap.switch_reason.map(|r| r.as_str().to_string());
+            st.switch_reason = snap.switch_reason.map(|r| sanitize_reason(r.as_str()));
+            st.next_check_at = snap.next_check.map(|deadline| {
+                let remaining = (deadline - now).max(0.0);
+                wall_now + Duration::from_secs_f64(remaining)
+            });
+            st.refresh_times_at(wall_now);
+        }
+        let key = (snap.state, snap.switch_reason);
+        if self.last_logged_selection != Some(key) {
+            if self.last_logged_selection.is_some() {
+                let active = snap.active_id.as_deref().unwrap_or("none");
+                let last = snap.last_success_id.as_deref().unwrap_or("none");
+                let reason = snap.switch_reason.map(|r| r.as_str()).unwrap_or("none");
+                line(
+                    log,
+                    format_args!(
+                        "selection state {} (active {active}, last success {last}, reason {reason})",
+                        snap.state.as_str()
+                    ),
+                );
+            }
+            self.last_logged_selection = Some(key);
         }
     }
 }
@@ -1507,6 +1643,140 @@ mod tests {
         assert_eq!(st.last_success_id, None);
         assert_eq!(st.last_sync, None);
         assert_eq!(st.host, "");
+        assert_eq!(st.offset_ms, None);
+        assert_eq!(st.delay_ms, None);
+        assert_eq!(st.stratum, None);
+        assert_eq!(st.last_valid_at, None);
+        assert_eq!(st.last_valid_age_s, None);
+        let refreshed = st.refreshed_at(Instant::now() + Duration::from_secs(60));
+        assert_eq!(refreshed.last_valid_age_s, None);
+    }
+
+    #[test]
+    fn applied_source_matches_measurement_and_holdover_keeps_growing_age() {
+        let cfg = config(vec![
+            candidate("home", "192.0.2.10"),
+            candidate("travel", "nts.example.org"),
+        ]);
+        let (mut engine, first, status) = new_engine(&cfg);
+        {
+            let st = status.lock().unwrap();
+            assert_eq!(st.favorite_id.as_deref(), Some("home"));
+            assert_eq!(st.active_id, None);
+            assert_eq!(st.host, "");
+            assert_eq!(st.selection_state.as_deref(), Some("searching"));
+            assert_eq!(st.offset_ms, None);
+            assert_eq!(st.stratum, None);
+            assert_eq!(st.last_valid_at, None);
+            assert_eq!(st.last_valid_age_s, None);
+        }
+
+        // Wrong peer on the favorite: failover to the fallback candidate is
+        // not an applied measurement; host/offset/age stay absent.
+        let next = result(
+            &mut engine,
+            &status,
+            0.0,
+            &first[0],
+            CycleOutcome::Failed(FailureKind::Authentication),
+        );
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].candidate, 1);
+        {
+            let st = status.lock().unwrap();
+            assert_eq!(st.active_id, None);
+            assert_eq!(st.host, "");
+            assert_eq!(st.offset_ms, None);
+            assert_eq!(st.stratum, None);
+            assert_eq!(st.last_valid_at, None);
+            assert_eq!(st.last_success_id, None);
+        }
+
+        let mut applied = sample(10.0);
+        applied.response.stratum = 2;
+        let after_apply = result(
+            &mut engine,
+            &status,
+            1.0,
+            &next[0],
+            CycleOutcome::Valid(applied, 1.0),
+        );
+        assert_eq!(after_apply.len(), 1);
+        assert_eq!(after_apply[0].purpose, Purpose::Probe);
+        let probe = after_apply[0].clone();
+        let (valid_at, offset_before, stratum_before) = {
+            let st = status.lock().unwrap();
+            assert_eq!(st.host, "nts.example.org");
+            assert_eq!(st.active_id.as_deref(), Some("travel"));
+            assert_eq!(st.last_success_id.as_deref(), Some("travel"));
+            assert_eq!(st.selection_state.as_deref(), Some("fallback"));
+            assert_eq!(st.stratum, Some(2));
+            assert!((st.offset_ms.unwrap() - 10.0).abs() < 0.01);
+            assert!(st.last_valid_age_s.is_some());
+            (
+                st.last_valid_at.expect("monotonic timestamp recorded"),
+                st.offset_ms,
+                st.stratum,
+            )
+        };
+
+        // A successful higher-priority probe is evidence only: it must not
+        // change the applied source, host, offset, stratum or valid timestamp.
+        let mut probe_sample = sample(500.0);
+        probe_sample.response.stratum = 9;
+        let more = result(
+            &mut engine,
+            &status,
+            2.0,
+            &probe,
+            CycleOutcome::Valid(probe_sample, 2.0),
+        );
+        assert!(more.is_empty());
+        assert!(engine.clock().steps.is_empty());
+        {
+            let st = status.lock().unwrap();
+            assert_eq!(st.host, "nts.example.org");
+            assert_eq!(st.active_id.as_deref(), Some("travel"));
+            assert_eq!(st.last_valid_at, Some(valid_at));
+            assert_eq!(st.offset_ms, offset_before);
+            assert_eq!(st.stratum, stratum_before);
+        }
+
+        // The next active cycle on the fallback fails: holdover, no active
+        // source, last success kept, and the monotonic age keeps growing.
+        let tick = engine.on_tick(65.0, &status, &mut |_| {}).unwrap();
+        let active_req = tick
+            .iter()
+            .find(|r| r.purpose == Purpose::Active)
+            .cloned()
+            .expect("active measurement scheduled");
+        assert_eq!(active_req.candidate, 1);
+        let hold = result(
+            &mut engine,
+            &status,
+            65.0,
+            &active_req,
+            CycleOutcome::Failed(FailureKind::Timeout),
+        );
+        assert!(hold.is_empty());
+        let (mut st, next_check_at) = {
+            let st = status.lock().unwrap();
+            assert_eq!(st.selection_state.as_deref(), Some("holdover"));
+            assert_eq!(st.active_id, None);
+            assert_eq!(st.last_success_id.as_deref(), Some("travel"));
+            assert_eq!(st.host, "nts.example.org");
+            assert_eq!(st.last_valid_at, Some(valid_at));
+            assert_eq!(st.last_sync, Some(st.last_sync.unwrap()), "wall time kept");
+            (st.clone(), st.next_check_at)
+        };
+        assert!(next_check_at.is_some(), "holdover schedules a retry");
+        // Age is derived from the monotonic timestamp, not the wall clock.
+        st.last_sync = Some(9_999_999_999.0);
+        let later = st.refreshed_at(valid_at + Duration::from_secs(30));
+        let age = later.last_valid_age_s.expect("age present");
+        assert!((29.9..=30.1).contains(&age), "age {age}");
+        assert_eq!(later.selection_state.as_deref(), Some("holdover"));
+        assert!(later.next_check_in_s.unwrap() <= 10.0);
     }
 
     #[test]

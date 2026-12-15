@@ -897,7 +897,6 @@ fn service_main(_start_arguments: Vec<OsString>) {
     } else {
         Config::load()
     }));
-    let status = Arc::new(Mutex::new(Status::default()));
     let sync_candidates: Vec<Candidate> = match managed.as_deref() {
         Some(sources) => candidates_from_policy(sources),
         None => {
@@ -911,6 +910,13 @@ fn service_main(_start_arguments: Vec<OsString>) {
             }]
         }
     };
+    let mut initial_status = Status {
+        mode: Some(if managed.is_some() { "managed" } else { "legacy" }.into()),
+        favorite_id: sync_candidates.first().map(|c| c.id.clone()),
+        ..Status::default()
+    };
+    initial_status.refresh_times_at(Instant::now());
+    let status = Arc::new(Mutex::new(initial_status));
 
     {
         let (config, status, log, managed) =
@@ -1053,11 +1059,15 @@ fn handle_request(
             .unwrap_or_default();
         (id, custom, false)
     };
+    let mut served = status.lock().map(|s| s.clone()).unwrap_or_default();
+    // The mode indicator always agrees with the managed flag from policy D.
+    served.mode = Some(if managed_flag { "managed" } else { "legacy" }.into());
+    let served = served.refreshed_at(Instant::now());
     Reply {
-        error,
+        error: error.map(|e| sync::sanitize_reason(&e)),
         server_id,
         custom,
-        status: status.lock().map(|s| s.clone()).unwrap_or_default(),
+        status: served,
         managed: managed_flag,
     }
 }
@@ -1598,6 +1608,7 @@ mod tests {
         assert!(status_reply.managed);
         assert_eq!(status_reply.server_id, "home");
         assert_eq!(status_reply.status.host, "192.0.2.10");
+        assert_eq!(status_reply.status.mode.as_deref(), Some("managed"));
     }
 
     #[test]
@@ -1624,12 +1635,57 @@ mod tests {
         assert_eq!(r.error, None);
         assert!(!r.managed);
         assert_eq!(r.server_id, "netnod");
+        assert_eq!(r.status.mode.as_deref(), Some("legacy"));
         assert_eq!(Config::load().server, "netnod");
         let Ok(Command::SetSource(candidate)) = rx.try_recv() else {
             panic!("expected a server switch");
         };
         assert_eq!(candidate.id, r.server_id);
         assert_eq!(candidate.source, config.lock().unwrap().source());
+    }
+
+    #[test]
+    fn status_reply_uses_monotonic_age_and_sanitizes_reason() {
+        let now = Instant::now();
+        let status = Mutex::new(Status {
+            last_valid_at: Some(now - Duration::from_secs(10)),
+            next_check_at: Some(now + Duration::from_secs(5)),
+            last_sync: Some(4_000_000_000.0), // wildly different wall time is ignored
+            switch_reason: Some("timeout-failover".into()),
+            ..Status::default()
+        });
+        let config = Mutex::new(Config::default());
+        let (tx, _rx) = mpsc::channel();
+        let commands = Mutex::new(tx);
+        let reply = handle_request(
+            Request::Status,
+            Client { is_admin: false },
+            None,
+            &config,
+            &status,
+            &commands,
+        );
+        let st = reply.status;
+        assert_eq!(st.mode.as_deref(), Some("legacy"));
+        let age = st.last_valid_age_s.expect("age computed from monotonic instant");
+        assert!((9.0..=11.0).contains(&age), "age {age}");
+        let next = st.next_check_in_s.expect("next check computed");
+        assert!((0.0..=5.0).contains(&next), "next {next}");
+        assert_eq!(st.switch_reason.as_deref(), Some("timeout-failover"));
+    }
+
+    #[test]
+    fn status_reason_is_bounded_and_redacts_paths_and_secrets() {
+        let raw = format!(
+            "failed reading C:\\Users\\alice\\secret\\root.pem cookie=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 {{\"packet\":\"raw\"}} {}",
+            "z".repeat(500)
+        );
+        let clean = sync::sanitize_reason(&raw);
+        assert!(clean.chars().count() <= sync::MAX_REASON_CHARS);
+        assert!(!clean.contains("Users"), "{clean}");
+        assert!(!clean.contains("root.pem"), "{clean}");
+        assert!(!clean.contains("ABCDEFGHIJKLMNOP"), "{clean}");
+        assert!(!clean.contains('\n'), "{clean}");
     }
 
     #[test]
