@@ -97,6 +97,7 @@ where
         service: false,
     };
     let mut it = raw.into_iter();
+    let mut server_set = false;
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => return Err(String::new()),
@@ -107,7 +108,9 @@ where
                 if host.is_empty() || host.starts_with('-') {
                     return Err("--check-nts needs a host".into());
                 }
-                args.check_nts = Some(host);
+                if args.check_nts.replace(host).is_some() {
+                    return Err("--check-nts accepts only one host".into());
+                }
             }
             "--set" => args.set = true,
             "--sync" => args.sync = true,
@@ -147,8 +150,14 @@ where
                 args.poll = Duration::from_secs(secs);
             }
             s if s.starts_with('-') => return Err(format!("unknown option {s}")),
-            s => args.server = s.into(),
+            s => {
+                args.server = s.into();
+                server_set = true;
+            }
         }
+    }
+    if server_set && args.check_nts.is_some() {
+        return Err("--check-nts accepts only one host".into());
     }
     if args.check_nts.is_some()
         && (args.nts
@@ -616,6 +625,13 @@ mod tests {
     fn check_nts_requires_host() {
         assert!(parse(&["--check-nts"]).unwrap_err().contains("host"));
         assert!(parse(&["--check-nts", "--nts"]).unwrap_err().contains("host"));
+    }
+
+    #[test]
+    fn check_rejects_ambiguous_targets() {
+        assert!(parse(&["a.example", "--check-nts", "b.example"]).is_err());
+        assert!(parse(&["--check-nts", "a.example", "b.example"]).is_err());
+        assert!(parse(&["--check-nts", "a.example", "--check-nts", "b.example"]).is_err());
     }
 
     #[test]
