@@ -30,6 +30,17 @@ tray's "What's new" link opens.
   files); removal of the policy restores legacy behaviour after a restart.
 - Log rotation keeps one old log without requiring delete permission on the
   hardened data directory.
+- Managed policies can pin a source to one private CA with `ca_file` under
+  `%ProgramData%\nts-client\trust`. The filename is validated strictly, the
+  CA bundle is read and validated at policy load, and only that source trusts
+  it; Windows system trust and the Windows store are not used or changed.
+  Missing, unreadable or malformed CA data makes the policy invalid instead of
+  falling back. Sessions and cookies are never shared across trust contexts;
+  changing a CA file requires a service restart.
+- Add `--check-policy <id>`, a read-only check of a concrete managed policy
+  source using the same host and trust anchors as the service. Absent, invalid
+  or unknown policies exit with code 9 without touching the clock, service,
+  registry or configuration.
 
 ## 1.0.3
 

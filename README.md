@@ -50,6 +50,7 @@ Uninstall from **Settings → Apps**.
 
 ```powershell
 nts-client --check-nts time.cloudflare.com # read-only end-to-end NTS check
+nts-client --check-policy home            # check the managed policy source
 nts-client time.cloudflare.com --nts      # measure the offset over NTS
 nts-client nts.netnod.se --nts-ke         # show what NTS key exchange negotiates
 nts-client pool.ntp.org                   # plain NTP, for comparison
@@ -83,18 +84,29 @@ Failures distinguish the phase and use stable exit codes:
 | 6 | UDP send/receive failed or timed out |
 | 7 | NTS authentication failed (Unique ID, authenticator, AEAD, NAK) |
 | 8 | NTP packet validation failed (decode, mode, stratum, leap, timestamp) |
+| 9 | Policy/CA configuration error for `--check-policy` (absent, invalid or unknown ID) |
+
+`--check-policy <id> [-t TIMEOUT_SECS]` runs the same read-only check for the
+source with that exact ID in the administrator-managed policy. It uses the
+host and trust anchors (Windows system trust or the source's `ca_file`) that
+the service derives from the same file, so a private CA is checked exactly as
+the service uses it. If `policy.json` is absent, invalid, or has no such ID,
+the command prints the configuration error and exits with code 9 without any
+network check, clock change, fallback to plain NTP, or service/config change.
+`--check-nts` keeps using Windows system trust only.
+
 ## Administrator-Managed Policy
 
 Administrators can pin the service to an NTS-only source with
-`C:\ProgramData\nts-client\policy.json`. The file is optional and only read by
-the service at startup (and checked by `--start`); it is never edited by the
-tray, the service, or the named-pipe API.
+`C:\ProgramData\nts-client\policy.json`. The file is optional and read by the
+service at startup, by `--start`, and by the read-only `--check-policy`
+command; it is never edited by the tray, the service, or the named-pipe API.
 
 ```json
 {
   "version": 1,
   "sources": [
-    { "id": "home", "host": "192.0.2.10" }
+    { "id": "home", "host": "192.0.2.10", "ca_file": "home-root.pem" }
   ]
 }
 ```
@@ -105,9 +117,29 @@ tray, the service, or the named-pipe API.
   URL scheme, path, port, brackets or whitespace. Unknown fields, duplicate
   IDs/targets (case-insensitive), empty lists, other versions, and files over
   64 KiB are rejected.
-- Only Windows system trust is supported in this version. Any `ca_file` field
-  is rejected explicitly rather than ignored; `%ProgramData%\nts-client\trust`
-  is reserved for a later release.
+- Without `ca_file`, the source uses Windows system trust exactly as before.
+  With `ca_file`, **only that CA bundle** authenticates this source's NTS-KE
+  server. The Windows certificate store is neither consulted nor modified, and
+  the other sources, if any in a later version, keep their own trust context.
+  TLS identity is still the configured `host`; an IP literal requires a
+  matching IP SAN in the server certificate.
+- `ca_file` is a bare filename directly under
+  `C:\ProgramData\nts-client\trust` (for example `home-root.pem`), never a
+  path. Absolute, UNC, drive/device, ADS (`:`), separator, `..`, leading or
+  trailing dot/space, control-character and Windows reserved device names are
+  rejected, as are reparse points/symlinks for the trust directory or file.
+  The directory must exist and the resolved file must stay directly inside it.
+- CA contents are read and validated when `policy.json` is loaded, before any
+  network connection: missing, unreadable, directory, empty, oversized (over
+  256 KiB), malformed PEM/DER, unsupported PEM blocks or data without a valid
+  X.509 certificate make the policy `Invalid`. There is no silent fallback to
+  system trust. PEM `CERTIFICATE` blocks and a single raw DER certificate are
+  accepted; private keys are never read or logged. Certificate contents are
+  not written to status or logs.
+- After changing a CA file (or `policy.json`), restart the service; the policy
+  and CA are only read at service startup and by `--start`/`--check-policy`.
+  A runtime certificate error (for example an expired server certificate)
+  affects only the source using that trust context.
 - **Valid policy:** the service uses that NTS source, ignores
   `config.json` for the active source, reports `managed: true` over the pipe
   (the service ID is the policy `id`), and rejects `SetServer` and `SetCustom`
@@ -128,7 +160,10 @@ protected Windows ACLs to the data directory, `trust`, and an existing
 elevated), `LOCAL SERVICE` and interactive users get read-only access to the
 directory and policy/CA files and cannot create, modify, delete, or replace
 them, and the parent grants no delete-child right. Pre-created directories and
-files are hardened too. The installer pre-creates `config.json`, `sync.log`
+service files are hardened too, but a pre-existing `policy.json` or CA file
+owned by any account other than SYSTEM, Administrators or the installing
+account is refused instead of adopted; the service and `--check-policy` apply
+the same owner check when loading. The installer pre-creates `config.json`, `sync.log`
 and `sync.log.old` with explicit writable ACLs for `LOCAL SERVICE` (write and
 append, no delete), so legacy settings and log rotation keep working without
 granting blanket write in the data directory. Local administrators and SYSTEM
@@ -139,7 +174,8 @@ account.
 
 - Plain NTP needs explicit consent in the tray. Custom servers can only be set from an **administrator account**.
 - The tray talks to the service over a local named pipe that remote machines can't access.
-- NTS certificates are checked against Windows' own certificate store.
+- NTS certificates are checked against Windows' own certificate store, or for
+  a managed source with `ca_file`, only against that validated private CA.
 - An administrator-managed policy locks the active source and disables manual selection and clock-changing CLI commands.
 - Updates are only installed if the download matches the SHA-256 that GitHub records for the release file
 

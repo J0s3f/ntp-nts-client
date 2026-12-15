@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::nts_ke::TrustContext;
 use crate::servers::{self, Protocol};
 use crate::sync::Source;
 
@@ -64,12 +65,14 @@ impl Config {
             return Source {
                 host: c.host.clone(),
                 protocol: c.protocol,
+                trust: TrustContext::System,
             };
         }
         let server = servers::find(&self.server).unwrap_or_else(servers::default_server);
         Source {
             host: server.host.into(),
             protocol: server.protocol,
+            trust: TrustContext::System,
         }
     }
 }

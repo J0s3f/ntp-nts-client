@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::client::{ClientError, Sample, fmt_host_port, query_with, resolve};
 use crate::nts::NtsSession;
-use crate::nts_ke::{self, KeError};
+use crate::nts_ke::{self, KeError, TrustContext};
 
 /// Stage of a check that failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +29,8 @@ pub enum CheckPhase {
     Authentication,
     /// NTP header checks: mode, stratum, leap indicator, timestamps, decoding (exit 8)
     PacketValidation,
+    /// Policy or CA configuration could not be loaded for `--check-policy` (exit 9)
+    Policy,
 }
 
 impl CheckPhase {
@@ -41,6 +43,7 @@ impl CheckPhase {
             Self::Udp => 6,
             Self::Authentication => 7,
             Self::PacketValidation => 8,
+            Self::Policy => 9,
         }
     }
 
@@ -53,6 +56,7 @@ impl CheckPhase {
             Self::Udp => "UDP/network",
             Self::Authentication => "NTS authentication",
             Self::PacketValidation => "NTP packet validation",
+            Self::Policy => "policy configuration",
         }
     }
 }
@@ -107,7 +111,7 @@ fn classify_ke(e: &KeError) -> CheckPhase {
     match e {
         KeError::Resolve(_) => CheckPhase::Dns,
         KeError::InvalidName(_) => CheckPhase::NtsKe,
-        KeError::Io(_) | KeError::Tls(_) => CheckPhase::TcpTls,
+        KeError::Io(_) | KeError::Tls(_) | KeError::InvalidTrust(_) => CheckPhase::TcpTls,
         KeError::AlpnMismatch => CheckPhase::TcpTls,
         KeError::Timeout("TCP connect" | "TLS handshake") => CheckPhase::TcpTls,
         KeError::Timeout(_)
@@ -137,11 +141,15 @@ fn classify_ntp(e: &ClientError) -> CheckPhase {
 /// `timeout` is applied to the NTS-KE connection/handshake/records and to the
 /// single authenticated NTP query. NTS-KE is attempted once so the worst-case
 /// runtime stays bounded. No plain NTP fallback is attempted.
-pub fn check_nts(server: &str, timeout: Duration) -> Result<CheckReport, CheckError> {
+pub fn check_nts(
+    server: &str,
+    timeout: Duration,
+    trust: &TrustContext,
+) -> Result<CheckReport, CheckError> {
     let (host, port) = nts_ke::split_host_port(server, nts_ke::DEFAULT_KE_PORT)
         .map_err(|e| CheckError::new(CheckPhase::Usage, e))?;
 
-    let keys = nts_ke::key_exchange(&host, port, timeout).map_err(|e| {
+    let keys = nts_ke::key_exchange(&host, port, timeout, trust).map_err(|e| {
         CheckError::new(
             classify_ke(&e),
             format!("NTS-KE with {} failed: {e}", fmt_host_port(&host, port)),
@@ -187,6 +195,7 @@ mod tests {
     use super::*;
     use crate::nts::NtsError;
     use crate::packet::{DecodeError, Mode};
+    use crate::test_support::{TestCa, spawn_ke_server};
     use std::net::TcpListener;
 
     #[test]
@@ -198,6 +207,7 @@ mod tests {
         assert_eq!(CheckPhase::Udp.exit_code(), 6);
         assert_eq!(CheckPhase::Authentication.exit_code(), 7);
         assert_eq!(CheckPhase::PacketValidation.exit_code(), 8);
+        assert_eq!(CheckPhase::Policy.exit_code(), 9);
         assert_eq!(CheckPhase::TcpTls.label(), "TCP/TLS");
     }
 
@@ -217,6 +227,10 @@ mod tests {
             CheckPhase::TcpTls
         );
         assert_eq!(classify_ke(&KeError::AlpnMismatch), CheckPhase::TcpTls);
+        assert_eq!(
+            classify_ke(&KeError::InvalidTrust("bad".into())),
+            CheckPhase::TcpTls
+        );
         assert_eq!(
             classify_ke(&KeError::Timeout("TCP connect")),
             CheckPhase::TcpTls
@@ -295,23 +309,70 @@ mod tests {
 
     #[test]
     fn invalid_port_is_a_usage_error() {
-        let e = check_nts("127.0.0.1:notaport", Duration::from_millis(500)).unwrap_err();
+        let e = check_nts(
+            "127.0.0.1:notaport",
+            Duration::from_millis(500),
+            &TrustContext::System,
+        )
+        .unwrap_err();
         assert_eq!(e.phase, CheckPhase::Usage);
         assert_eq!(e.exit_code(), 2);
     }
 
     #[test]
     fn invalid_tls_name_is_an_nts_ke_error() {
-        let e = check_nts("bad name", Duration::from_millis(500)).unwrap_err();
+        let e = check_nts(
+            "bad name",
+            Duration::from_millis(500),
+            &TrustContext::System,
+        )
+        .unwrap_err();
         assert_eq!(e.phase, CheckPhase::NtsKe);
         assert_eq!(e.exit_code(), 5);
     }
 
     #[test]
     fn unresolvable_host_is_a_dns_error() {
-        let e = check_nts("no-such-host.invalid", Duration::from_millis(500)).unwrap_err();
+        let e = check_nts(
+            "no-such-host.invalid",
+            Duration::from_millis(500),
+            &TrustContext::System,
+        )
+        .unwrap_err();
         assert_eq!(e.phase, CheckPhase::Dns);
         assert_eq!(e.exit_code(), 3);
+    }
+
+    #[test]
+    fn check_uses_the_supplied_trust_context() {
+        let ca = TestCa::new();
+        let leaf = ca.issue_default(&["localhost"]);
+
+        let (port, server) = spawn_ke_server(&leaf);
+        let ok = check_nts(
+            &format!("localhost:{port}"),
+            Duration::from_millis(500),
+            &ca.trust(),
+        );
+        server.join().unwrap();
+        // TLS and NTS-KE succeeded; only the UDP query to the negotiated
+        // localhost NTP endpoint has nobody listening.
+        let err = ok.expect_err("no local NTP server is running");
+        assert!(
+            matches!(err.phase, CheckPhase::Dns | CheckPhase::Udp),
+            "{err:?}"
+        );
+
+        let other = TestCa::new();
+        let (port, server) = spawn_ke_server(&leaf);
+        let err = check_nts(
+            &format!("localhost:{port}"),
+            Duration::from_millis(500),
+            &other.trust(),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(err.phase, CheckPhase::TcpTls);
     }
 
     #[test]
@@ -319,7 +380,12 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
-        let e = check_nts(&addr.to_string(), Duration::from_millis(500)).unwrap_err();
+        let e = check_nts(
+            &addr.to_string(),
+            Duration::from_millis(500),
+            &TrustContext::System,
+        )
+        .unwrap_err();
         assert_eq!(e.phase, CheckPhase::TcpTls);
         assert_eq!(e.exit_code(), 4);
         assert!(!e.message.contains("cookie"));

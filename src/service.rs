@@ -1447,6 +1447,7 @@ mod tests {
             id: id.into(),
             host: host.into(),
             ca_file: None,
+            trust: crate::nts_ke::TrustContext::System,
         }
     }
 

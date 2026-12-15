@@ -2,8 +2,9 @@ use std::process::ExitCode;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use nts_client::check::check_nts;
+use nts_client::check::{check_nts, CheckPhase, CheckReport};
 use nts_client::client::{fmt_host_port, query_with, resolve, Plain, Protection, Sample};
+use nts_client::nts_ke::TrustContext;
 use nts_client::packet::LeapIndicator;
 use nts_client::servers::Protocol;
 use nts_client::{clock, nts, nts_ke, policy, service, sync, time};
@@ -11,6 +12,7 @@ use nts_client::{clock, nts, nts_ke, policy, service, sync, time};
 const USAGE: &str = "\
 Usage: nts-client [SERVER] [-n SAMPLES] [-t TIMEOUT_SECS] [--nts [--set] | --nts-ke | --sync [-p POLL_SECS]]
        nts-client --check-nts HOST [-t TIMEOUT_SECS]
+       nts-client --check-policy ID [-t TIMEOUT_SECS]
        nts-client [--install] [--start] | --stop | --uninstall | --auto-timezone on|off
 
   SERVER   host, host:port, ip or [ipv6]:port (default: time.cloudflare.com)
@@ -27,6 +29,15 @@ Usage: nts-client [SERVER] [-n SAMPLES] [-t TIMEOUT_SECS] [--nts [--set] | --nts
            never falls back to plain NTP.
            Exit codes: 0 ok, 2 usage, 3 DNS, 4 TCP/TLS, 5 NTS-KE,
            6 UDP/network, 7 NTS authentication, 8 NTP packet validation.
+  --check-policy ID
+           read-only end-to-end NTS check for the source with ID in the
+           administrator-managed policy.json, using that source's host and
+           trust anchors (system or its ca_file). It fails without a check
+           when the policy is absent, invalid or has no such ID. Never changes
+           the clock, service, registry or config and never falls back to
+           plain NTP.
+           Exit codes: 0 ok, 2 usage, 3-8 as for --check-nts,
+           9 policy/CA configuration error (absent, invalid or unknown ID).
   --set    with --nts: step the system clock to the measured time
            (needs an elevated/administrator terminal)
   --sync   keep the system clock in sync over NTS until Ctrl+C: steps big
@@ -61,6 +72,7 @@ struct Args {
     nts: bool,
     nts_ke: bool,
     check_nts: Option<String>,
+    check_policy: Option<String>,
     set: bool,
     sync: bool,
     poll: Duration,
@@ -88,6 +100,7 @@ where
         nts: false,
         nts_ke: false,
         check_nts: None,
+        check_policy: None,
         set: false,
         sync: false,
         poll: Duration::from_secs(64),
@@ -113,6 +126,15 @@ where
                 }
                 if args.check_nts.replace(host).is_some() {
                     return Err("--check-nts accepts only one host".into());
+                }
+            }
+            "--check-policy" => {
+                let id = it.next().ok_or("--check-policy needs a source id")?;
+                if id.is_empty() || id.starts_with('-') {
+                    return Err("--check-policy needs a source id".into());
+                }
+                if args.check_policy.replace(id).is_some() {
+                    return Err("--check-policy accepts only one source id".into());
                 }
             }
             "--set" => args.set = true,
@@ -159,10 +181,13 @@ where
             }
         }
     }
-    if server_set && args.check_nts.is_some() {
-        return Err("--check-nts accepts only one host".into());
+    if server_set && (args.check_nts.is_some() || args.check_policy.is_some()) {
+        return Err("a read-only check accepts only one target".into());
     }
-    if args.check_nts.is_some()
+    if args.check_nts.is_some() && args.check_policy.is_some() {
+        return Err("--check-nts and --check-policy cannot be combined".into());
+    }
+    if (args.check_nts.is_some() || args.check_policy.is_some())
         && (args.nts
             || args.nts_ke
             || args.set
@@ -174,7 +199,7 @@ where
             || args.service
             || args.auto_timezone.is_some())
     {
-        return Err("--check-nts cannot be combined with other modes".into());
+        return Err("--check-nts and --check-policy cannot be combined with other modes".into());
     }
     if args.set && !args.nts {
         return Err("--set needs --nts: only authenticated time is used to set the clock".into());
@@ -204,6 +229,9 @@ fn main() -> ExitCode {
     };
     if args.check_nts.is_some() {
         return run_check_nts(&args);
+    }
+    if args.check_policy.is_some() {
+        return run_check_policy(&args);
     }
     if args.install {
         if let Err(e) = service::install() {
@@ -280,10 +308,10 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Read-only end-to-end NTS check used by `--check-nts`.
+/// Read-only end-to-end NTS check used by `--check-nts` (system trust only).
 fn run_check_nts(args: &Args) -> ExitCode {
     let host = args.check_nts.as_deref().unwrap_or_default();
-    let report = match check_nts(host, args.timeout) {
+    let report = match check_nts(host, args.timeout, &TrustContext::System) {
         Ok(r) => r,
         Err(e) => {
             eprintln!(
@@ -294,9 +322,68 @@ fn run_check_nts(args: &Args) -> ExitCode {
             return ExitCode::from(e.exit_code());
         }
     };
+    print_check_report(&report, None);
+    ExitCode::SUCCESS
+}
+
+/// Read-only end-to-end NTS check of a concrete managed policy source,
+/// using exactly the host and trust context the service derives from it.
+fn run_check_policy(args: &Args) -> ExitCode {
+    let id = args.check_policy.as_deref().unwrap_or_default();
+    let policy_path = policy::policy_path();
+    let policy = match policy::PolicyState::load_default() {
+        policy::PolicyState::Absent => {
+            eprintln!(
+                "error: no administrator-managed policy at {}; \
+                 --check-policy needs a valid policy with source ID {id:?}",
+                policy_path.display()
+            );
+            return ExitCode::from(CheckPhase::Policy.exit_code());
+        }
+        policy::PolicyState::Invalid(reason) => {
+            eprintln!(
+                "error: {} is invalid: {reason}; refusing to check any source",
+                policy_path.display()
+            );
+            return ExitCode::from(CheckPhase::Policy.exit_code());
+        }
+        policy::PolicyState::Valid(policy) => policy,
+    };
+    let source = match policy.source_for_id(id) {
+        Ok(source) => source,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::from(CheckPhase::Policy.exit_code());
+        }
+    };
+    let report = match check_nts(&source.host, args.timeout, &source.trust) {
+        Ok(report) => report,
+        Err(e) => {
+            eprintln!(
+                "error: policy check for {id:?} on {} failed in phase {}: {}",
+                source.host,
+                e.phase.label(),
+                e.message
+            );
+            return ExitCode::from(e.exit_code());
+        }
+    };
+    let trust = if source.trust.is_system() {
+        "Windows system trust"
+    } else {
+        "private CA bundle"
+    };
+    print_check_report(&report, Some((id, trust)));
+    ExitCode::SUCCESS
+}
+
+fn print_check_report(report: &CheckReport, policy: Option<(&str, &str)>) {
     let s = &report.sample;
     let offset_ms = s.offset.as_millis_f64();
     println!("NTS check for {}", report.host);
+    if let Some((id, trust)) = policy {
+        println!("  Policy source     : {id} ({trust})");
+    }
     println!("  Host              : {}", report.host);
     println!(
         "  Negotiated target : {} ({})",
@@ -319,7 +406,6 @@ fn run_check_nts(args: &Args) -> ExitCode {
         "  Authentication    : NTS (AEAD_AES_SIV_CMAC_256), {} cookies left",
         report.cookies_left
     );
-    ExitCode::SUCCESS
 }
 
 /// Takes `args.samples` samples and returns the one with the lowest delay
@@ -377,9 +463,15 @@ fn run_nts(args: &Args) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let keys = match nts_ke::key_exchange_with_retries(&host, port, args.timeout, |n, e| {
-        eprintln!("NTS-KE attempt {n} failed: {e}, retrying");
-    }) {
+    let keys = match nts_ke::key_exchange_with_retries(
+        &host,
+        port,
+        args.timeout,
+        &TrustContext::System,
+        |n, e| {
+            eprintln!("NTS-KE attempt {n} failed: {e}, retrying");
+        },
+    ) {
         Ok(k) => k,
         Err(e) => {
             eprintln!("error: NTS-KE with {host}:{port} failed: {e}");
@@ -427,6 +519,7 @@ fn run_sync(args: &Args) -> ExitCode {
         source: sync::Source {
             host: args.server.clone(),
             protocol: Protocol::Nts,
+            trust: TrustContext::System,
         },
         samples: args.samples,
         timeout: args.timeout,
@@ -554,7 +647,7 @@ fn run_nts_ke(args: &Args) -> ExitCode {
     );
 
     let start = std::time::Instant::now();
-    let keys = match nts_ke::key_exchange(&host, port, args.timeout) {
+    let keys = match nts_ke::key_exchange(&host, port, args.timeout, &TrustContext::System) {
         Ok(k) => k,
         Err(e) => {
             eprintln!("error: {e}");
@@ -642,6 +735,8 @@ mod tests {
         assert!(parse(&["a.example", "--check-nts", "b.example"]).is_err());
         assert!(parse(&["--check-nts", "a.example", "b.example"]).is_err());
         assert!(parse(&["--check-nts", "a.example", "--check-nts", "b.example"]).is_err());
+        assert!(parse(&["--check-policy", "a", "b.example"]).is_err());
+        assert!(parse(&["--check-policy", "a", "--check-policy", "b"]).is_err());
     }
 
     #[test]
@@ -650,5 +745,45 @@ mod tests {
             let e = parse(&["--check-nts", "example.org", flag]).unwrap_err();
             assert!(e.contains("cannot be combined"), "{flag}: {e}");
         }
+        assert!(parse(&["--check-nts", "example.org", "--check-policy", "home"]).is_err());
+    }
+
+    #[test]
+    fn check_policy_parses_id_and_timeout() {
+        let a = parse(&["--check-policy", "home", "-t", "2"]).unwrap();
+        assert_eq!(a.check_policy.as_deref(), Some("home"));
+        assert_eq!(a.timeout, Duration::from_secs(2));
+        assert!(a.check_nts.is_none() && !a.nts && !a.set && !a.sync);
+    }
+
+    #[test]
+    fn check_policy_requires_id_and_rejects_other_modes() {
+        assert!(parse(&["--check-policy"]).unwrap_err().contains("source id"));
+        assert!(
+            parse(&["--check-policy", "--nts"])
+                .unwrap_err()
+                .contains("source id")
+        );
+        for flag in ["--nts", "--nts-ke", "--set", "--sync", "--install", "--start", "--stop", "--uninstall", "--service"] {
+            let e = parse(&["--check-policy", "home", flag]).unwrap_err();
+            assert!(e.contains("cannot be combined"), "{flag}: {e}");
+        }
+    }
+
+    #[test]
+    fn policy_check_resolves_the_same_source_as_the_service() {
+        let policy = policy::Policy {
+            version: 1,
+            sources: vec![policy::PolicySource {
+                id: "home".into(),
+                host: "192.0.2.10".into(),
+                ca_file: None,
+                trust: TrustContext::System,
+            }],
+        };
+        let service_source = policy.active().source();
+        let check_source = policy.source_for_id("home").unwrap();
+        assert_eq!(service_source, check_source);
+        assert!(policy.source_for_id("other").is_err());
     }
 }

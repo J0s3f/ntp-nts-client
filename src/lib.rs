@@ -17,5 +17,7 @@ pub mod service;
 pub mod sync;
 pub mod time;
 pub mod timezone;
+#[cfg(test)]
+pub mod test_support;
 pub mod tzdetect;
 pub mod update;

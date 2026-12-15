@@ -15,17 +15,20 @@ use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
-    SetNamedSecurityInfoW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
+    SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
 use windows_sys::Win32::Security::{
-    ACL, CheckTokenMembership, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
-    GetSecurityDescriptorDacl, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, WinBuiltinAdministratorsSid,
+    ACL, CheckTokenMembership, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid,
+    GetSecurityDescriptorDacl, GetTokenInformation, OWNER_SECURITY_INFORMATION,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE,
+    TOKEN_QUERY, TOKEN_USER, TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid,
+    WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use crate::policy;
 
@@ -45,12 +48,16 @@ pub const DATA_DIR_SDDL: &str =
     "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;IU)(A;OICI;0x1200a9;;;LS)";
 
 /// `%ProgramData%\nts-client\trust`: SYSTEM/Administrators full, LocalService
-/// read/execute only. Protected DACL, inheritable to CA files.
-pub const TRUST_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;LS)";
+/// and interactive users read/execute only (CA certificates are public).
+/// Protected DACL, inheritable to CA files.
+pub const TRUST_DIR_SDDL: &str =
+    "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;LS)(A;OICI;0x1200a9;;;IU)";
 
-/// `policy.json` and CA files: SYSTEM/Administrators full, LocalService read
-/// only. Protected DACL; no interactive-user access.
-pub const POLICY_FILE_SDDL: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;LS)";
+/// `policy.json` and CA files: SYSTEM/Administrators full, LocalService and
+/// interactive users read only, so `--check-policy` works without elevation.
+/// Protected DACL.
+pub const POLICY_FILE_SDDL: &str =
+    "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;LS)(A;;0x1200a9;;;IU)";
 
 /// Existing or newly created `config.json` / `sync.log`: SYSTEM/Administrators
 /// full, LocalService write/append without delete, interactive users read.
@@ -113,6 +120,7 @@ pub fn harden_data_dir(dir: &Path) -> Result<(), String> {
                     policy_path.display()
                 ));
             }
+            refuse_untrusted_owner(&policy_path)?;
             apply_dacl(&policy_path, POLICY_FILE_SDDL)?;
         }
         Err(e) if is_not_found(&e) => {}
@@ -187,6 +195,7 @@ fn protect_tree(dir: &Path) -> Result<(), String> {
             protect_tree(&path)?;
             apply_dacl(&path, TRUST_DIR_SDDL)?;
         } else if meta.is_file() {
+            refuse_untrusted_owner(&path)?;
             apply_dacl(&path, POLICY_FILE_SDDL)?;
         } else {
             return Err(format!(
@@ -300,6 +309,83 @@ fn apply_dacl(path: &Path, sddl: &str) -> Result<(), String> {
 
 fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+/// A policy or CA file pre-created by another, unprivileged account must not
+/// be adopted: hardening would otherwise turn its content into trusted
+/// administrator policy. Checked before ownership is moved to Administrators.
+fn refuse_untrusted_owner(path: &Path) -> Result<(), String> {
+    if has_trusted_owner(path)? {
+        return Ok(());
+    }
+    Err(format!(
+        "{} is owned by an untrusted account; an administrator must inspect and recreate it",
+        path.display()
+    ))
+}
+
+/// Whether `path` is owned by SYSTEM, Administrators or the account running
+/// this process (the elevated installer, the service, or the user running a
+/// read-only check). Any other owner could have planted the file.
+pub fn has_trusted_owner(path: &Path) -> Result<bool, String> {
+    let wide_path = wide(path);
+    unsafe {
+        let mut owner: PSID = ptr::null_mut();
+        let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        let status = GetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut sd,
+        );
+        if status != ERROR_SUCCESS {
+            return Err(format!(
+                "could not read the owner of {}: {}",
+                path.display(),
+                io::Error::from_raw_os_error(status as i32)
+            ));
+        }
+        let trusted = !owner.is_null()
+            && (sid_is(owner, WinLocalSystemSid)
+                || sid_is(owner, WinBuiltinAdministratorsSid)
+                || is_process_user(owner));
+        LocalFree(sd);
+        Ok(trusted)
+    }
+}
+
+unsafe fn sid_is(sid: PSID, kind: WELL_KNOWN_SID_TYPE) -> bool {
+    let mut buf = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut size = SECURITY_MAX_SID_SIZE;
+    unsafe {
+        CreateWellKnownSid(kind, ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) != 0
+            && EqualSid(sid, buf.as_mut_ptr().cast()) != 0
+    }
+}
+
+unsafe fn is_process_user(sid: PSID) -> bool {
+    unsafe {
+        let mut token: HANDLE = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        // TOKEN_USER is followed by its SID; u64 storage keeps it aligned.
+        let mut buf = [0u64; 64];
+        let mut len = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            size_of_val(&buf) as u32,
+            &mut len,
+        ) != 0;
+        CloseHandle(token);
+        ok && EqualSid(sid, (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid) != 0
+    }
 }
 
 fn is_elevated_admin() -> bool {
@@ -553,10 +639,12 @@ mod tests {
                 "{} must be read-only for LocalService",
                 file.display()
             );
+            let iu_mask = mask_for(&aces, &iu).expect("interactive read ACE");
+            assert_ne!(iu_mask & FILE_READ_DATA, 0, "{} readable for checks", file.display());
             assert_eq!(
-                mask_for(&aces, &iu),
-                None,
-                "{} has no interactive ACE",
+                iu_mask & FORBIDDEN_UNPRIVILEGED,
+                0,
+                "{} must be read-only for interactive users",
                 file.display()
             );
         }
@@ -578,7 +666,8 @@ mod tests {
         let trust = dir.join("trust");
         let (protected, aces) = dacl_aces(&trust);
         assert!(protected);
-        assert_eq!(mask_for(&aces, &iu), None);
+        let iu_trust = mask_for(&aces, &iu).expect("interactive read ACE on trust");
+        assert_eq!(iu_trust & FORBIDDEN_UNPRIVILEGED, 0);
         let ls_mask = mask_for(&aces, &ls).expect("LocalService ACE on trust");
         assert_ne!(ls_mask & FILE_READ_DATA, 0);
         assert_eq!(ls_mask & FORBIDDEN_UNPRIVILEGED, 0);
@@ -668,12 +757,6 @@ mod tests {
                     path.display()
                 );
             }
-            // Read access for the policy is not granted to interactive users.
-            assert!(!access_check(
-                &policy,
-                restricted,
-                FILE_GENERIC_READ | FILE_READ_DATA
-            ));
 
             let restricted_file = std::fs::File::from_raw_handle(restricted as _);
             drop(restricted_file);
