@@ -1,3 +1,4 @@
+pub mod acl;
 pub mod autostart;
 pub mod check;
 pub mod client;
@@ -8,6 +9,7 @@ pub mod ipc;
 pub mod nts;
 pub mod nts_ke;
 pub mod packet;
+pub mod policy;
 pub mod probe;
 pub mod registry;
 pub mod servers;

@@ -17,6 +17,18 @@ tray's "What's new" link opens.
   nothing is overwritten. A failed service start rolls Windows Time back.
   Older installs without a saved state keep a legacy fallback without claiming
   an original state.
+- Optional administrator-managed `%ProgramData%\nts-client\policy.json` pins
+  the service to one NTS-only source with Windows system trust. A valid policy
+  overrides the legacy server selection, marks replies as managed, and rejects
+  server changes over the pipe. An invalid or unreadable policy stops service
+  startup instead of falling back to defaults. `--sync` and `--nts --set`
+  refuse to change the clock while a policy file exists.
+- Install and upgrade harden the data directory, `trust` directory and
+  existing `policy.json` with protected ACLs (SYSTEM/Administrators full,
+  `LOCAL SERVICE` and users unable to modify, delete or replace policy/CA
+  files); removal of the policy restores legacy behaviour after a restart.
+- Log rotation keeps one old log without requiring delete permission on the
+  hardened data directory.
 
 ## 1.0.3
 
